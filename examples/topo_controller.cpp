@@ -1,23 +1,13 @@
 /**
  * rdl_topo_controller.cpp
- * Cross-Platform (Windows / macOS / Linux) C++17 RDL Dynamic Topology Reconstruction Controller.
+ * Cross-Platform (Windows / macOS / Linux / Raspberry Pi) C++17 RDL Controller
+ * supporting Joint-by-Joint Incremental Assembly & Real-Time Dynamics Reconstruction.
  *
- * Supports 3 Selectable Robot Configurations switched online from the MuJoCo GUI dropdown:
- *   - Scene 0 (SCENE_UR_SERIAL)    : UR-Style 6-DOF Manipulator (3-DOF Base Arm + 3-DOF Orthogonal Wrist)
- *   - Scene 1 (SCENE_DUAL_BRANCH)  : Dual-Branch Y-Tree Robot (2-DOF Torso + Left 3-DOF + Right 3-DOF, 5->8 DOF)
- *   - Scene 2 (SCENE_X_QUAD_BRANCH): X-Shape 4-Branch Robot (2-DOF Hub + 4 Diagonal 2-DOF Limbs, 6->10 DOF)
- *
- * Architecture:
- *   - Thread 1 (Real-Time 1 kHz Servo Loop):
- *       * Linux   : mlockall + SCHED_FIFO (prio 90) + pthread_setaffinity_np + clock_nanosleep(TIMER_ABSTIME)
- *       * macOS   : Mach THREAD_TIME_CONSTRAINT_POLICY + steady_clock hybrid sleep_until
- *       * Windows : timeBeginPeriod(1) + THREAD_PRIORITY_TIME_CRITICAL + SetThreadAffinityMask + hybrid sleep_until
- *       Runs deterministic Featherstone spatial algebra (RNEA + CRBA) with ZERO heap allocations
- *       (audited live via thread-local operator new instrumentation).
- *   - Thread 2 (Non-RT Network & Shadow Graph Builder):
- *       Communicates with PC MuJoCo GUI via Raw UDP (local/LAN) or Raw TCP (remote, TCP_NODELAY).
- *       When a scene switch or TopologyEvent arrives, reconstructs the Shadow RDL Model off the
- *       RT path and performs a wait-free atomic slot swap into Thread 1 (0 dropped ticks, 0 RT allocs).
+ * Every single joint installation updates `installed_joint_mask` and triggers an instant
+ * off-RT Shadow Graph reconstruction + wait-free atomic slot swap into the 1 kHz RT loop:
+ *   - Scene 0 (SCENE_UR_SERIAL)    : 3 -> 4 (J4) -> 5 (J5) -> 6 (J6) DOF
+ *   - Scene 1 (SCENE_DUAL_BRANCH)  : 5 -> 6 (R1) -> 7 (R2) -> 8 (R3) DOF
+ *   - Scene 2 (SCENE_X_QUAD_BRANCH): 6 -> 7 (C1) -> 8 (C2) -> 9 (D1) -> 10 (D2) DOF
  *
  * Quick Standalone Build:
  *   Linux  : g++ -std=c++17 -O3 -Wall -Wextra -pthread rdl_topo_controller.cpp -o rdl_topo_controller -lrt
@@ -573,6 +563,7 @@ struct RdlModelSlot {
     uint32_t scene_id = SCENE_UR_SERIAL;
     uint32_t epoch = 0;
     uint32_t flags = TOPO_FLAG_RECONFIG_ENABLED;
+    uint32_t applied_joint_mask = kBaseMaskUrSerial;
     int active_dof = 3;
     double rebuild_us = 0.0;
     DynamicNode nodes[kMaxPhysicalJoints]{};
@@ -582,11 +573,12 @@ struct RdlModelSlot {
 #endif
 
     // ========================================================================
-    // Multi-Scene Online Topological Graph Reconstruction (Shadow Slot)
+    // Joint-by-Joint Incremental Topological Graph Reconstruction (Shadow Slot)
     // ========================================================================
     void reconstructFromTopology(uint32_t new_scene_id,
                                  uint32_t new_epoch,
                                  uint32_t new_flags,
+                                 uint32_t installed_mask,
                                  double locked_joint_angle,
                                  double payload_mass) {
         auto t0 = osal::SteadyClock::now();
@@ -596,18 +588,26 @@ struct RdlModelSlot {
         flags = new_flags;
 
         const bool reconfig_on = (new_flags & TOPO_FLAG_RECONFIG_ENABLED) != 0;
-        const bool docked      = reconfig_on && ((new_flags & TOPO_FLAG_DOCKED_MODULE) != 0);
-        const bool docked_2    = reconfig_on && ((new_flags & TOPO_FLAG_DOCKED_MODULE_2) != 0);
         const bool lock_fault  = reconfig_on && ((new_flags & TOPO_FLAG_LOCK_FAULT_JOINT) != 0);
         const bool has_payload = reconfig_on && ((new_flags & TOPO_FLAG_PAYLOAD_ATTACHED) != 0) && (payload_mass > 1e-6);
 
         if (new_scene_id == SCENE_DUAL_BRANCH) {
-            buildDualBranchScene(docked, lock_fault, has_payload, locked_joint_angle, payload_mass);
+            uint32_t eff_mask = reconfig_on ? (installed_mask | kBaseMaskDualBranch) : kBaseMaskDualBranch;
+            buildDualBranchScene(eff_mask, lock_fault, has_payload, locked_joint_angle, payload_mass);
         } else if (new_scene_id == SCENE_X_QUAD_BRANCH) {
-            buildXQuadBranchScene(docked, docked_2, lock_fault, has_payload, locked_joint_angle, payload_mass);
+            uint32_t eff_mask = reconfig_on ? (installed_mask | kBaseMaskXQuadBranch) : kBaseMaskXQuadBranch;
+            buildXQuadBranchScene(eff_mask, lock_fault, has_payload, locked_joint_angle, payload_mass);
         } else {
-            buildUrSerialScene(docked, lock_fault, has_payload, locked_joint_angle, payload_mass);
+            uint32_t eff_mask = reconfig_on ? (installed_mask | kBaseMaskUrSerial) : kBaseMaskUrSerial;
+            buildUrSerialScene(eff_mask, lock_fault, has_payload, locked_joint_angle, payload_mass);
         }
+
+        // Compute exact bitmask of currently modeled active DOFs
+        uint32_t active_mask = 0;
+        for (int i = 0; i < active_dof; ++i) {
+            active_mask |= (1u << nodes[i].phys_idx);
+        }
+        applied_joint_mask = active_mask;
 
         rebuild_us = osal::elapsedUs(t0, osal::SteadyClock::now());
     }
@@ -691,83 +691,107 @@ struct RdlModelSlot {
     }
 
 private:
-    // ---------------- Scene 0: UR-Style 6-DOF Arm (3+3 Modular Assembly) ----------------
-    void buildUrSerialScene(bool docked, bool lock_j3, bool has_payload,
+    // ---------------- Scene 0: UR-Style 6-DOF Arm (3 -> 4 -> 5 -> 6 DOF) ----------------
+    void buildUrSerialScene(uint32_t mask, bool lock_j3, bool has_payload,
                             double locked_j3_angle, double payload_mass) {
-        const Mat6 I1 = spatialInertia(3.5, {{0.0,  0.0, 0.0}},  Mat3::diag(0.018, 0.018, 0.022));
-        const Mat6 I2 = spatialInertia(4.2, {{0.20, 0.0, 0.0}},  Mat3::diag(0.015, 0.065, 0.065));
-        const Mat6 I3 = spatialInertia(2.8, {{0.17, 0.0, 0.0}},  Mat3::diag(0.010, 0.035, 0.035));
-        const Mat6 Im = spatialInertia(0.8, {{0.0,  0.0, 0.0}},  Mat3::diag(0.002, 0.002, 0.002));
-        const Mat6 I4 = spatialInertia(1.2, {{0.0,  0.048, 0.0}}, Mat3::diag(0.004, 0.003, 0.004));
-        const Mat6 I5 = spatialInertia(1.0, {{0.0,  0.0, -0.048}}, Mat3::diag(0.003, 0.003, 0.002));
-        const Mat6 I6 = spatialInertia(0.7, {{0.0,  0.045, 0.0}}, Mat3::diag(0.002, 0.002, 0.002));
+        const bool has_j3 = (mask & (1u << 3)) != 0;
+        const bool has_j4 = has_j3 && ((mask & (1u << 4)) != 0);
+        const bool has_j5 = has_j4 && ((mask & (1u << 5)) != 0);
 
-        // Link 3 effective inertia (includes module_base when docked, or arm tip payload when undocked)
+        const Mat6 I1 = spatialInertia(3.5, {{0.0,  0.0,    0.0}},  Mat3::diag(0.018, 0.018, 0.022));
+        const Mat6 I2 = spatialInertia(4.2, {{0.20, 0.0,    0.0}},  Mat3::diag(0.015, 0.065, 0.065));
+        const Mat6 I3 = spatialInertia(2.8, {{0.17, 0.0,    0.0}},  Mat3::diag(0.010, 0.035, 0.035));
+        const Mat6 I4 = spatialInertia(1.2, {{0.0,  0.048,  0.0}},  Mat3::diag(0.004, 0.003, 0.004));
+        const Mat6 I5 = spatialInertia(1.0, {{0.0,  0.0,   -0.048}}, Mat3::diag(0.003, 0.003, 0.002));
+        const Mat6 I6 = spatialInertia(0.7, {{0.0,  0.045,  0.0}},  Mat3::diag(0.002, 0.002, 0.002));
+
+        // Individual single-joint module docking collars (strictly matching MJCF mod_k_base)
+        const Mat6 Ic0 = spatialInertia(0.30, {{0.0, 0.0, 0.0}}, Mat3::diag(0.0010, 0.0010, 0.0010));
+        const Mat6 Ic1 = spatialInertia(0.25, {{0.0, 0.0, 0.0}}, Mat3::diag(0.0008, 0.0008, 0.0008));
+        const Mat6 Ic2 = spatialInertia(0.20, {{0.0, 0.0, 0.0}}, Mat3::diag(0.0006, 0.0006, 0.0006));
+
         Mat6 I3_eff = I3;
-        if (docked) {
-            Mat6 X3m = spatialTransform(Mat3::identity(), {{0.34, 0.10, 0.0}});
-            I3_eff = mat6Add(I3_eff, spatialInertiaTransform(X3m, Im));
-        } else if (has_payload) {
+        if (has_j3) {
+            Mat6 X3c = spatialTransform(Mat3::identity(), {{0.34, 0.10, 0.0}});
+            I3_eff = mat6Add(I3_eff, spatialInertiaTransform(X3c, Ic0));
+        }
+        if (has_payload && !has_j5) {
             Mat6 I_pay = spherePayloadInertia(payload_mass);
             Mat6 X3p = spatialTransform(Mat3::identity(), {{0.34, 0.10, 0.0}});
             I3_eff = mat6Add(I3_eff, spatialInertiaTransform(X3p, I_pay));
         }
 
         int idx = 0;
-        // J1: Shoulder Pan (Z)
+        // J0: Shoulder Pan (Z)
         nodes[idx++] = {0, -1, 2, {{0.0, 0.0, 0.16}}, Mat3::identity(), I1, 0.030, 0.15, 260.0, 28.0};
 
-        // J2: Shoulder Lift (Y) with iconic UR lateral offset +0.13m along Y
+        // J1: Shoulder Lift (Y)
         Mat6 I2_eff = I2;
         if (lock_j3) {
             Mat3 R23 = Mat3::rotAxis(1, locked_j3_angle);
             Mat6 X23 = spatialTransform(R23, {{0.40, -0.11, 0.0}});
             I2_eff = mat6Add(I2_eff, spatialInertiaTransform(X23, I3_eff));
         }
-        int j2_idx = idx;
+        int j1_idx = idx;
         nodes[idx++] = {1, 0, 1, {{0.0, 0.13, 0.0}}, Mat3::identity(), I2_eff, 0.035, 0.15, 340.0, 36.0};
 
-        int parent_for_j4 = j2_idx;
-        Vec3 offset_for_j4 = {{0.34, 0.10, 0.0}};
-        Mat3 rot_for_j4 = Mat3::identity();
+        int parent_for_j3 = j1_idx;
+        Vec3 offset_for_j3 = {{0.34, 0.10, 0.0}};
+        Mat3 rot_for_j3 = Mat3::identity();
 
         if (!lock_j3) {
-            // J3: Elbow (Y) with iconic UR inward step -0.11m along Y
-            parent_for_j4 = idx;
-            nodes[idx++] = {2, j2_idx, 1, {{0.40, -0.11, 0.0}}, Mat3::identity(), I3_eff, 0.025, 0.12, 300.0, 32.0};
+            parent_for_j3 = idx;
+            nodes[idx++] = {2, j1_idx, 1, {{0.40, -0.11, 0.0}}, Mat3::identity(), I3_eff, 0.025, 0.12, 300.0, 32.0};
         } else {
             Mat3 R23 = Mat3::rotAxis(1, locked_j3_angle);
-            parent_for_j4 = j2_idx;
-            offset_for_j4 = Vec3{{0.40, -0.11, 0.0}} + mat3MulVec(R23, Vec3{{0.34, 0.10, 0.0}});
-            rot_for_j4 = R23;
+            parent_for_j3 = j1_idx;
+            offset_for_j3 = Vec3{{0.40, -0.11, 0.0}} + mat3MulVec(R23, Vec3{{0.34, 0.10, 0.0}});
+            rot_for_j3 = R23;
         }
 
-        if (docked) {
-            // 3-DOF UR Orthogonal Wrist Module: J4(Y) -> J5(Z) -> J6(Y)
-            int j4_idx = idx;
-            nodes[idx++] = {3, parent_for_j4, 1, offset_for_j4, rot_for_j4, I4, 0.020, 0.08, 160.0, 18.0};
-
-            int j5_idx = idx;
-            nodes[idx++] = {4, j4_idx, 2, {{0.0, 0.095, 0.0}}, Mat3::identity(), I5, 0.015, 0.06, 130.0, 15.0};
-
-            Mat6 I6_eff = I6;
-            if (has_payload) {
-                Mat6 I_pay = spherePayloadInertia(payload_mass);
-                Mat6 X6p = spatialTransform(Mat3::identity(), {{0.0, 0.095, 0.0}});
-                I6_eff = mat6Add(I6_eff, spatialInertiaTransform(X6p, I_pay));
+        // Incremental single-joint wrist assembly: J3(Y) -> J4(Z) -> J5(Y)
+        if (has_j3) {
+            Mat6 I4_eff = I4;
+            if (has_j4) {
+                Mat6 X4c = spatialTransform(Mat3::identity(), {{0.0, 0.095, 0.0}});
+                I4_eff = mat6Add(I4_eff, spatialInertiaTransform(X4c, Ic1));
             }
-            nodes[idx++] = {5, j5_idx, 1, {{0.0, 0.0, -0.095}}, Mat3::identity(), I6_eff, 0.012, 0.05, 100.0, 12.0};
+            int j3_idx = idx;
+            nodes[idx++] = {3, parent_for_j3, 1, offset_for_j3, rot_for_j3, I4_eff, 0.020, 0.08, 160.0, 18.0};
+
+            if (has_j4) {
+                Mat6 I5_eff = I5;
+                if (has_j5) {
+                    Mat6 X5c = spatialTransform(Mat3::identity(), {{0.0, 0.0, -0.095}});
+                    I5_eff = mat6Add(I5_eff, spatialInertiaTransform(X5c, Ic2));
+                }
+                int j4_idx = idx;
+                nodes[idx++] = {4, j3_idx, 2, {{0.0, 0.095, 0.0}}, Mat3::identity(), I5_eff, 0.015, 0.06, 130.0, 15.0};
+
+                if (has_j5) {
+                    Mat6 I6_eff = I6;
+                    if (has_payload) {
+                        Mat6 I_pay = spherePayloadInertia(payload_mass);
+                        Mat6 X6p = spatialTransform(Mat3::identity(), {{0.0, 0.095, 0.0}});
+                        I6_eff = mat6Add(I6_eff, spatialInertiaTransform(X6p, I_pay));
+                    }
+                    nodes[idx++] = {5, j4_idx, 1, {{0.0, 0.0, -0.095}}, Mat3::identity(), I6_eff, 0.012, 0.05, 100.0, 12.0};
+                }
+            }
         }
 
         active_dof = idx;
     }
 
-    // ---------------- Scene 1: Dual-Branch Y-Tree (Torso + Left/Right Arms, 5->8 DOF) ----------------
-    void buildDualBranchScene(bool docked, bool lock_l_elbow, bool has_payload,
+    // ---------------- Scene 1: Dual-Branch Y-Tree (5 -> 6 -> 7 -> 8 DOF) ----------------
+    void buildDualBranchScene(uint32_t mask, bool lock_l_elbow, bool has_payload,
                               double locked_angle, double payload_mass) {
+        const bool has_j5 = (mask & (1u << 5)) != 0;
+        const bool has_j6 = has_j5 && ((mask & (1u << 6)) != 0);
+        const bool has_j7 = has_j6 && ((mask & (1u << 7)) != 0);
+
         const Mat6 It0 = spatialInertia(4.0, {{0.0, 0.0, 0.0}},   Mat3::diag(0.030, 0.030, 0.035));
         const Mat6 It1 = spatialInertia(5.5, {{0.0, 0.0, 0.16}},  Mat3::diag(0.080, 0.050, 0.060));
-        const Mat6 Irm = spatialInertia(0.8, {{0.0, 0.0, 0.0}},   Mat3::diag(0.002, 0.002, 0.002));
 
         const Mat6 Il_sh = spatialInertia(1.5, {{0.0,  0.03, 0.0}}, Mat3::diag(0.005, 0.005, 0.005));
         const Mat6 Il_up = spatialInertia(2.0, {{0.13, 0.0,  0.0}}, Mat3::diag(0.006, 0.018, 0.018));
@@ -777,28 +801,29 @@ private:
         const Mat6 Ir_up = spatialInertia(2.0, {{0.13, 0.0,  0.0}}, Mat3::diag(0.006, 0.018, 0.018));
         const Mat6 Ir_fo = spatialInertia(1.4, {{0.12, 0.0,  0.0}}, Mat3::diag(0.004, 0.012, 0.012));
 
-        // Torso pitch body fuses right_arm_base collar when docked
+        const Mat6 Ic0 = spatialInertia(0.35, {{0.0, 0.0, 0.0}}, Mat3::diag(0.0010, 0.0010, 0.0010));
+        const Mat6 Ic1 = spatialInertia(0.30, {{0.0, 0.0, 0.0}}, Mat3::diag(0.0010, 0.0010, 0.0010));
+        const Mat6 Ic2 = spatialInertia(0.25, {{0.0, 0.0, 0.0}}, Mat3::diag(0.0008, 0.0008, 0.0008));
+
         Mat6 It1_eff = It1;
-        if (docked) {
+        if (has_j5) {
             Mat6 Xtr = spatialTransform(Mat3::identity(), {{0.0, -0.22, 0.24}});
-            It1_eff = mat6Add(It1_eff, spatialInertiaTransform(Xtr, Irm));
+            It1_eff = mat6Add(It1_eff, spatialInertiaTransform(Xtr, Ic0));
         }
 
-        // Left forearm includes tip payload when undocked + payload ON
         Mat6 Il_fo_eff = Il_fo;
-        if (!docked && has_payload) {
+        if (has_payload && !has_j7) {
             Mat6 I_pay = spherePayloadInertia(payload_mass);
             Mat6 Xlp = spatialTransform(Mat3::identity(), {{0.24, 0.0, 0.0}});
             Il_fo_eff = mat6Add(Il_fo_eff, spatialInertiaTransform(Xlp, I_pay));
         }
 
         int idx = 0;
-        // Central Torso: J0 (Yaw Z), J1 (Pitch Y)
         nodes[idx++] = {0, -1, 2, {{0.0, 0.0, 0.38}}, Mat3::identity(), It0,     0.040, 0.20, 300.0, 32.0};
         int torso_idx = idx;
         nodes[idx++] = {1,  0, 1, {{0.0, 0.0, 0.0}},  Mat3::identity(), It1_eff, 0.045, 0.22, 360.0, 38.0};
 
-        // Branch 1: Left 3-DOF Arm (permanently mounted on torso_idx at (0, +0.22, 0.24))
+        // Branch 1: Left 3-DOF Arm (fixed base branch)
         int l_sh_idx = idx;
         nodes[idx++] = {2, torso_idx, 1, {{0.0, 0.22, 0.24}}, Mat3::identity(), Il_sh, 0.020, 0.10, 220.0, 24.0};
 
@@ -815,65 +840,84 @@ private:
             nodes[idx++] = {4, l_up_idx, 1, {{0.26, 0.0, 0.0}}, Mat3::identity(), Il_fo_eff, 0.015, 0.08, 180.0, 20.0};
         }
 
-        // Branch 2: Right 3-DOF Arm (dynamically docked onto torso_idx at (0, -0.22, 0.24))
-        if (docked) {
-            int r_sh_idx = idx;
-            nodes[idx++] = {5, torso_idx, 1, {{0.0, -0.22, 0.24}}, Mat3::identity(), Ir_sh, 0.020, 0.10, 220.0, 24.0};
-
-            int r_up_idx = idx;
-            nodes[idx++] = {6, r_sh_idx, 0, {{0.0, -0.06, 0.0}}, Mat3::identity(), Ir_up, 0.020, 0.10, 220.0, 24.0};
-
-            Mat6 Ir_fo_eff = Ir_fo;
-            if (has_payload) {
-                Mat6 I_pay = spherePayloadInertia(payload_mass);
-                Mat6 Xrp = spatialTransform(Mat3::identity(), {{0.24, 0.0, 0.0}});
-                Ir_fo_eff = mat6Add(Ir_fo_eff, spatialInertiaTransform(Xrp, I_pay));
+        // Branch 2: Right 3-DOF Arm assembled one joint at a time: J5(R1) -> J6(R2) -> J7(R3)
+        if (has_j5) {
+            Mat6 Ir_sh_eff = Ir_sh;
+            if (has_j6) {
+                Mat6 Xc1 = spatialTransform(Mat3::identity(), {{0.0, -0.06, 0.0}});
+                Ir_sh_eff = mat6Add(Ir_sh_eff, spatialInertiaTransform(Xc1, Ic1));
             }
-            nodes[idx++] = {7, r_up_idx, 1, {{0.26, 0.0, 0.0}}, Mat3::identity(), Ir_fo_eff, 0.015, 0.08, 180.0, 20.0};
+            int r_sh_idx = idx;
+            nodes[idx++] = {5, torso_idx, 1, {{0.0, -0.22, 0.24}}, Mat3::identity(), Ir_sh_eff, 0.020, 0.10, 220.0, 24.0};
+
+            if (has_j6) {
+                Mat6 Ir_up_eff = Ir_up;
+                if (has_j7) {
+                    Mat6 Xc2 = spatialTransform(Mat3::identity(), {{0.26, 0.0, 0.0}});
+                    Ir_up_eff = mat6Add(Ir_up_eff, spatialInertiaTransform(Xc2, Ic2));
+                }
+                int r_up_idx = idx;
+                nodes[idx++] = {6, r_sh_idx, 0, {{0.0, -0.06, 0.0}}, Mat3::identity(), Ir_up_eff, 0.020, 0.10, 220.0, 24.0};
+
+                if (has_j7) {
+                    Mat6 Ir_fo_eff = Ir_fo;
+                    if (has_payload) {
+                        Mat6 I_pay = spherePayloadInertia(payload_mass);
+                        Mat6 Xrp = spatialTransform(Mat3::identity(), {{0.24, 0.0, 0.0}});
+                        Ir_fo_eff = mat6Add(Ir_fo_eff, spatialInertiaTransform(Xrp, I_pay));
+                    }
+                    nodes[idx++] = {7, r_up_idx, 1, {{0.26, 0.0, 0.0}}, Mat3::identity(), Ir_fo_eff, 0.015, 0.08, 180.0, 20.0};
+                }
+            }
         }
 
         active_dof = idx;
     }
 
-    // ---------------- Scene 2: X-Shape 4-Branch Robot (Hub + 4 Limbs, 6->8->10 DOF) ----------------
-    void buildXQuadBranchScene(bool docked_c, bool docked_d, bool lock_armA_elbow, bool has_payload,
+    // ---------------- Scene 2: X-Shape 4-Branch (6 -> 7 -> 8 -> 9 -> 10 DOF) ----------------
+    void buildXQuadBranchScene(uint32_t mask, bool lock_armA_elbow, bool has_payload,
                                double locked_angle, double payload_mass) {
+        const bool has_j6 = (mask & (1u << 6)) != 0;
+        const bool has_j7 = has_j6 && ((mask & (1u << 7)) != 0);
+        const bool has_j8 = (mask & (1u << 8)) != 0;
+        const bool has_j9 = has_j8 && ((mask & (1u << 9)) != 0);
+
         const Mat6 Ih0  = spatialInertia(3.2, {{0.0,  0.0, 0.0}}, Mat3::diag(0.025, 0.025, 0.030));
         const Mat6 Ih1  = spatialInertia(4.5, {{0.0,  0.0, 0.0}}, Mat3::diag(0.045, 0.045, 0.065));
-        const Mat6 Icol = spatialInertia(0.6, {{0.0,  0.0, 0.0}}, Mat3::diag(0.002, 0.002, 0.002));
         const Mat6 Iup  = spatialInertia(1.8, {{0.12, 0.0, 0.0}}, Mat3::diag(0.005, 0.014, 0.014));
         const Mat6 Ifo  = spatialInertia(1.2, {{0.11, 0.0, 0.0}}, Mat3::diag(0.003, 0.009, 0.009));
 
+        const Mat6 Icol_up = spatialInertia(0.30, {{0.0, 0.0, 0.0}}, Mat3::diag(0.0010, 0.0010, 0.0010));
+        const Mat6 Icol_fo = spatialInertia(0.25, {{0.0, 0.0, 0.0}}, Mat3::diag(0.0008, 0.0008, 0.0008));
+
         constexpr double kRHub = 0.14;
-        const double ang_a =  0.25 * kPi;  // +45 deg (fixed)
-        const double ang_b = -0.75 * kPi;  // -135 deg (fixed)
-        const double ang_c = -0.25 * kPi;  // -45 deg (dockable mod 0)
-        const double ang_d =  0.75 * kPi;  // +135 deg (dockable mod 1)
+        const double ang_a =  0.25 * kPi;  // +45 deg
+        const double ang_b = -0.75 * kPi;  // -135 deg
+        const double ang_c = -0.25 * kPi;  // -45 deg
+        const double ang_d =  0.75 * kPi;  // +135 deg
 
         auto branchPos = [&](double rad) -> Vec3 {
             return {{kRHub * std::cos(rad), kRHub * std::sin(rad), 0.0}};
         };
 
-        // Central Hub fuses dockable collars C and/or D independently as carrier assembles them
         Mat6 Ih1_eff = Ih1;
-        if (docked_c) {
+        if (has_j6) {
             Mat6 Xhc = spatialTransform(Mat3::rotAxis(2, ang_c), branchPos(ang_c));
-            Ih1_eff = mat6Add(Ih1_eff, spatialInertiaTransform(Xhc, Icol));
+            Ih1_eff = mat6Add(Ih1_eff, spatialInertiaTransform(Xhc, Icol_up));
         }
-        if (docked_d) {
+        if (has_j8) {
             Mat6 Xhd = spatialTransform(Mat3::rotAxis(2, ang_d), branchPos(ang_d));
-            Ih1_eff = mat6Add(Ih1_eff, spatialInertiaTransform(Xhd, Icol));
+            Ih1_eff = mat6Add(Ih1_eff, spatialInertiaTransform(Xhd, Icol_up));
         }
 
         int idx = 0;
-        // Central 2-DOF Hub: J0 (Yaw Z), J1 (Pitch Y)
         nodes[idx++] = {0, -1, 2, {{0.0, 0.0, 0.42}}, Mat3::identity(), Ih0,     0.040, 0.20, 300.0, 32.0};
         int hub_idx = idx;
         nodes[idx++] = {1,  0, 1, {{0.0, 0.0, 0.0}},  Mat3::identity(), Ih1_eff, 0.045, 0.22, 360.0, 38.0};
 
-        // Branch A (+45 deg, fixed): phys joints 2 & 3 (fault-lock target = joint 3)
+        // Branch A (+45 deg, fixed)
         Mat6 Ia_fo = Ifo;
-        if (!docked_c && has_payload) {
+        if (has_payload && !has_j7) {
             Mat6 I_pay = spherePayloadInertia(payload_mass);
             Mat6 Xap = spatialTransform(Mat3::identity(), {{0.22, 0.0, 0.0}});
             Ia_fo = mat6Add(Ia_fo, spatialInertiaTransform(Xap, I_pay));
@@ -890,29 +934,45 @@ private:
             nodes[idx++] = {3, a1_idx, 1, {{0.24, 0.0, 0.0}}, Mat3::identity(), Ia_fo, 0.015, 0.08, 170.0, 18.0};
         }
 
-        // Branch B (-135 deg, fixed): phys joints 4 & 5
+        // Branch B (-135 deg, fixed)
         int b1_idx = idx;
         nodes[idx++] = {4, hub_idx, 1, branchPos(ang_b), Mat3::rotAxis(2, ang_b), Iup, 0.020, 0.10, 220.0, 24.0};
         nodes[idx++] = {5, b1_idx,  1, {{0.24, 0.0, 0.0}}, Mat3::identity(),      Ifo, 0.015, 0.08, 170.0, 18.0};
 
-        // Branch C (-45 deg, Dockable Module 0): phys joints 6 & 7 (hosts 5kg payload when docked)
-        if (docked_c) {
-            int c1_idx = idx;
-            nodes[idx++] = {6, hub_idx, 1, branchPos(ang_c), Mat3::rotAxis(2, ang_c), Iup, 0.020, 0.10, 220.0, 24.0};
-            Mat6 Ic_fo = Ifo;
-            if (has_payload) {
-                Mat6 I_pay = spherePayloadInertia(payload_mass);
-                Mat6 Xcp = spatialTransform(Mat3::identity(), {{0.22, 0.0, 0.0}});
-                Ic_fo = mat6Add(Ic_fo, spatialInertiaTransform(Xcp, I_pay));
+        // Branch C (-45 deg, assembled joint-by-joint: J6 -> J7)
+        if (has_j6) {
+            Mat6 Ic_up = Iup;
+            if (has_j7) {
+                Mat6 Xc_fo = spatialTransform(Mat3::identity(), {{0.24, 0.0, 0.0}});
+                Ic_up = mat6Add(Ic_up, spatialInertiaTransform(Xc_fo, Icol_fo));
             }
-            nodes[idx++] = {7, c1_idx, 1, {{0.24, 0.0, 0.0}}, Mat3::identity(), Ic_fo, 0.015, 0.08, 170.0, 18.0};
+            int c1_idx = idx;
+            nodes[idx++] = {6, hub_idx, 1, branchPos(ang_c), Mat3::rotAxis(2, ang_c), Ic_up, 0.020, 0.10, 220.0, 24.0};
+
+            if (has_j7) {
+                Mat6 Ic_fo = Ifo;
+                if (has_payload) {
+                    Mat6 I_pay = spherePayloadInertia(payload_mass);
+                    Mat6 Xcp = spatialTransform(Mat3::identity(), {{0.22, 0.0, 0.0}});
+                    Ic_fo = mat6Add(Ic_fo, spatialInertiaTransform(Xcp, I_pay));
+                }
+                nodes[idx++] = {7, c1_idx, 1, {{0.24, 0.0, 0.0}}, Mat3::identity(), Ic_fo, 0.015, 0.08, 170.0, 18.0};
+            }
         }
 
-        // Branch D (+135 deg, Dockable Module 1): phys joints 8 & 9
-        if (docked_d) {
+        // Branch D (+135 deg, assembled joint-by-joint: J8 -> J9)
+        if (has_j8) {
+            Mat6 Id_up = Iup;
+            if (has_j9) {
+                Mat6 Xd_fo = spatialTransform(Mat3::identity(), {{0.24, 0.0, 0.0}});
+                Id_up = mat6Add(Id_up, spatialInertiaTransform(Xd_fo, Icol_fo));
+            }
             int d1_idx = idx;
-            nodes[idx++] = {8, hub_idx, 1, branchPos(ang_d), Mat3::rotAxis(2, ang_d), Iup, 0.020, 0.10, 220.0, 24.0};
-            nodes[idx++] = {9, d1_idx,  1, {{0.24, 0.0, 0.0}}, Mat3::identity(),      Ifo, 0.015, 0.08, 170.0, 18.0};
+            nodes[idx++] = {8, hub_idx, 1, branchPos(ang_d), Mat3::rotAxis(2, ang_d), Id_up, 0.020, 0.10, 220.0, 24.0};
+
+            if (has_j9) {
+                nodes[idx++] = {9, d1_idx, 1, {{0.24, 0.0, 0.0}}, Mat3::identity(), Ifo, 0.015, 0.08, 170.0, 18.0};
+            }
         }
 
         active_dof = idx;
@@ -986,8 +1046,8 @@ public:
           port_(port),
           enable_rt_(enable_rt),
           rt_cpu_(rt_cpu) {
-        slots_[0].reconstructFromTopology(SCENE_UR_SERIAL, 0, TOPO_FLAG_RECONFIG_ENABLED, 0.0, 0.0);
-        slots_[1].reconstructFromTopology(SCENE_UR_SERIAL, 0, TOPO_FLAG_RECONFIG_ENABLED, 0.0, 0.0);
+        slots_[0].reconstructFromTopology(SCENE_UR_SERIAL, 0, TOPO_FLAG_RECONFIG_ENABLED, kBaseMaskUrSerial, 0.0, 0.0);
+        slots_[1].reconstructFromTopology(SCENE_UR_SERIAL, 0, TOPO_FLAG_RECONFIG_ENABLED, kBaseMaskUrSerial, 0.0, 0.0);
     }
 
     int run() {
@@ -1092,6 +1152,7 @@ private:
             rdl_out.active_dof         = static_cast<uint32_t>(n);
             rdl_out.applied_epoch      = model.epoch;
             rdl_out.applied_flags      = model.flags;
+            rdl_out.applied_joint_mask = model.applied_joint_mask;
             rdl_out.rt_drop_count      = drop_count;
             rdl_out.rt_heap_allocs     = g_rt_heap_alloc_count.load(std::memory_order_relaxed);
             rdl_out.t_dyn_us           = t_dyn_us;
@@ -1111,7 +1172,8 @@ private:
     void maybeRebuildShadowGraph(const SimToRdlPacket& pkt) {
         if (pkt.scene_id == last_built_scene_ &&
             pkt.topology_epoch == last_built_epoch_ &&
-            pkt.topology_flags == last_built_flags_) {
+            pkt.topology_flags == last_built_flags_ &&
+            pkt.installed_joint_mask == last_built_mask_) {
             return;
         }
         while (pending_slot_.load(std::memory_order_acquire) != -1 && g_running) {
@@ -1122,20 +1184,22 @@ private:
             pkt.scene_id,
             pkt.topology_epoch,
             pkt.topology_flags,
+            pkt.installed_joint_mask,
             pkt.locked_joint_angle,
             pkt.payload_mass
         );
         last_built_scene_ = pkt.scene_id;
         last_built_epoch_ = pkt.topology_epoch;
         last_built_flags_ = pkt.topology_flags;
+        last_built_mask_  = pkt.installed_joint_mask;
         pending_slot_.store(shadow_idx, std::memory_order_release);
 
         static const char* kSceneNames[3] = {"UR-6DOF", "DualBranch-Y", "X-QuadBranch"};
         const char* sname = (pkt.scene_id < 3) ? kSceneNames[pkt.scene_id] : "Unknown";
         std::cout << "[ShadowGraph] Scene=" << sname
                   << " | epoch=" << pkt.topology_epoch
-                  << " | active_dof=" << slots_[shadow_idx].active_dof
-                  << " | flags=0x" << std::hex << pkt.topology_flags << std::dec
+                  << " | mask=0x" << std::hex << pkt.installed_joint_mask
+                  << " | active_dof=" << std::dec << slots_[shadow_idx].active_dof
                   << " | rebuild=" << slots_[shadow_idx].rebuild_us << " us\n";
     }
 
@@ -1180,7 +1244,7 @@ private:
         }
 
         std::cout << "[RDL Controller] Listening on UDP *:" << port_
-                  << " (Local / Direct LAN mode). Press Ctrl+C to quit.\n";
+                  << " (Joint-by-Joint Dynamic Reconstruction). Press Ctrl+C to quit.\n";
 
         SimToRdlPacket rx_pkt{};
         RdlToSimPacket tx_pkt{};
@@ -1293,6 +1357,7 @@ private:
     uint32_t last_built_scene_ = SCENE_UR_SERIAL;
     uint32_t last_built_epoch_ = 0;
     uint32_t last_built_flags_ = TOPO_FLAG_RECONFIG_ENABLED;
+    uint32_t last_built_mask_  = kBaseMaskUrSerial;
 
     TripleBuffer<SimToRdlPacket> rx_buf_;
     TripleBuffer<RdlToSimPacket> tx_buf_;

@@ -3,21 +3,18 @@
 """
 topo_reconfig_sim.py
 Multi-Configuration MuJoCo 3D Showcase & Processor-in-the-Loop (PIL) Verification GUI
-for RDL Dynamic Topology Reconstruction.
+for Joint-by-Joint Incremental Assembly & Real-Time RDL Dynamics Reconstruction.
 
 Features:
-  - Realistic procedural industrial CAD meshes & studio lighting in `topo_assets/`
-  - Large 6-DOF Heavy-Duty Industrial Carrier Robot with articulated 2-finger parallel
-    gripper that picks dockable modules from a staging workstation and performs coaxial
-    assembly / disassembly onto the target modular robot (no self-assembly!)
-  - 3 Selectable Target Modular Robot Configurations via GUI Dropdown:
-      0. UR-Style 6-DOF Arm        : 3-DOF UR Base Arm + Carrier-Assembled 3-DOF Wrist (3 -> 6 DOF)
-      1. Dual-Branch Y-Tree Robot  : 2-DOF Torso + Left 3-DOF Arm + Carrier-Assembled Right Arm (5 -> 8 DOF)
-      2. X-Shape 4-Branch Robot    : 2-DOF Hub + 2 Fixed & 2 Carrier-Assembled Limbs (6 -> 8 -> 10 DOF)
-
-Connects to Cross-Platform (Windows / macOS / Linux / Raspberry Pi) C++ RDL Controller:
-  - Local / Direct LAN : Raw UDP (sub-millisecond latency)
-  - Remote Network     : Raw TCP (TCP_NODELAY, reliable framed stream)
+  - 6-DOF Heavy-Duty Industrial Carrier Robot with articulated 2-finger gripper that
+    picks single-joint modules from the staging workstation and installs ONE JOINT AT A TIME.
+  - Every single joint lock immediately updates `installed_joint_mask`, triggers off-RT
+    Shadow Graph reconstruction in C++ RDL, and expands M(q) & gravity compensation live:
+      0. UR-Style 6-DOF Arm        : 3 -> 4 (J4) -> 5 (J5) -> 6 (J6) DOF
+      1. Dual-Branch Y-Tree Robot  : 5 -> 6 (R1) -> 7 (R2) -> 8 (R3) DOF
+      2. X-Shape 4-Branch Robot    : 6 -> 7 (C1) -> 8 (C2) -> 9 (D1) -> 10 (D2) DOF
+  - Post-assembly continuous C2-smooth multi-joint sinusoidal trajectory tracking test.
+  - Supports both Local/LAN Raw UDP and Remote Raw TCP (TCP_NODELAY).
 
 Usage:
   pip install mujoco numpy PyQt5 PyOpenGL
@@ -42,7 +39,6 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import mujoco
 
-# Ensure local `topo_assets` package resolves regardless of current working directory
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
 if _THIS_DIR not in sys.path:
     sys.path.insert(0, _THIS_DIR)
@@ -52,6 +48,7 @@ from topo_assets import (
     SCENE_DUAL_BRANCH,
     SCENE_X_QUAD_BRANCH,
     SCENE_DISPLAY_NAMES,
+    BASE_MASKS,
     load_mesh_assets,
     build_scene_xml,
     get_scene_assembly_spec,
@@ -90,14 +87,14 @@ if sys.platform == "win32":
 
 
 # ============================================================================
-# 1. Binary Protocol Constants (Strictly Matching examples/topo_protocol.hpp)
+# 1. Binary Protocol Constants (Strictly Matching cpp/topo_protocol.hpp)
 # ============================================================================
 MAGIC_SIM_TO_RDL = 0x52444C54  # "RDLT"
 MAGIC_RDL_TO_SIM = 0x544C4452  # "TLDR"
 MAX_JOINTS = 10
 
-SIM_TO_RDL_FMT = "<IQdIIIdd3d10d10d10d10d10d"  # 472 bytes
-RDL_TO_SIM_FMT = "<IQIIIIII10d10d100d6d"       # 1044 bytes
+SIM_TO_RDL_FMT = "<IQdIIIIdd3d10d10d10d10d10d"  # 476 bytes
+RDL_TO_SIM_FMT = "<IQIIIIIII10d10d100d6d"       # 1048 bytes
 SIM_TO_RDL_SIZE = struct.calcsize(SIM_TO_RDL_FMT)
 RDL_TO_SIM_SIZE = struct.calcsize(RDL_TO_SIM_FMT)
 
@@ -106,7 +103,6 @@ TOPO_FLAG_LOCK_FAULT_JOINT = (1 << 1)
 TOPO_FLAG_PAYLOAD_ATTACHED = (1 << 2)
 TOPO_FLAG_RECONFIG_ENABLED = (1 << 3)
 TOPO_FLAG_SPACE_0G_MODE    = (1 << 4)
-TOPO_FLAG_DOCKED_MODULE_2  = (1 << 5)
 
 
 def min_jerk(s: float) -> Tuple[float, float, float]:
@@ -214,17 +210,18 @@ class RdlTransportClient:
                     "active_dof": vals[3],
                     "applied_epoch": vals[4],
                     "applied_flags": vals[5],
-                    "rt_drop_count": vals[6],
-                    "rt_heap_allocs": vals[7],
-                    "tau_cmd": np.array(vals[8:18], dtype=np.float64),
-                    "tau_grav": np.array(vals[18:28], dtype=np.float64),
-                    "M": np.array(vals[28:128], dtype=np.float64).reshape(10, 10),
-                    "t_dyn_us": vals[128],
-                    "t_dyn_avg_us": vals[129],
-                    "t_dyn_wcet_us": vals[130],
-                    "t_rebuild_us": vals[131],
-                    "t_rt_jitter_us": vals[132],
-                    "t_rt_jitter_max_us": vals[133],
+                    "applied_joint_mask": vals[6],
+                    "rt_drop_count": vals[7],
+                    "rt_heap_allocs": vals[8],
+                    "tau_cmd": np.array(vals[9:19], dtype=np.float64),
+                    "tau_grav": np.array(vals[19:29], dtype=np.float64),
+                    "M": np.array(vals[29:129], dtype=np.float64).reshape(10, 10),
+                    "t_dyn_us": vals[129],
+                    "t_dyn_avg_us": vals[130],
+                    "t_dyn_wcet_us": vals[131],
+                    "t_rebuild_us": vals[132],
+                    "t_rt_jitter_us": vals[133],
+                    "t_rt_jitter_max_us": vals[134],
                 }
             except socket.timeout:
                 return None
@@ -241,37 +238,41 @@ class RdlTransportClient:
 
 
 # ============================================================================
-# 3. Multi-Scene Topology Tree + Adaptive M(q) Heatmap & Waveform Widgets
+# 3. Per-Joint Topology Tree + Real-Time M(q) Heatmap & Waveform Widgets
 # ============================================================================
 class TopologyAndMatrixWidget(QWidget):
-    """Draws the live Kinematic Tree (UR / Dual-Branch Y / X-Shape Quad) & Mass Matrix M(q) Heatmap."""
+    """Draws the live per-joint Kinematic Tree & Mass Matrix M(q) Heatmap expanding 1 joint at a time."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setMinimumHeight(200)
         self.scene_id = SCENE_UR_SERIAL
         self.active_dof = 3
-        self.docked_mods = [False]
+        self.installed_mask = BASE_MASKS[SCENE_UR_SERIAL]
         self.lock_fault = False
         self.payload_on = False
         self.reconfig_on = True
         self.M = np.eye(10, dtype=np.float64)
 
-    def update_state(self, scene_id: int, active_dof: int, docked_mods: List[bool],
+    def update_state(self, scene_id: int, active_dof: int, installed_mask: int,
                      lock_fault: bool, payload_on: bool, reconfig_on: bool, M: np.ndarray):
         self.scene_id = scene_id
         self.active_dof = max(1, min(10, int(active_dof)))
-        self.docked_mods = list(docked_mods)
+        self.installed_mask = int(installed_mask)
         self.lock_fault = lock_fault
         self.payload_on = payload_on
         self.reconfig_on = reconfig_on
         self.M = M
         self.update()
 
-    def _mod_color(self, is_docked: bool) -> QColor:
-        if is_docked and self.reconfig_on:
+    def _is_inst(self, j_idx: int) -> bool:
+        return bool(self.installed_mask & (1 << j_idx))
+
+    def _mod_color(self, j_idx: int) -> QColor:
+        inst = self._is_inst(j_idx)
+        if inst and self.reconfig_on:
             return QColor(16, 185, 129)
-        if is_docked and not self.reconfig_on:
+        if inst and not self.reconfig_on:
             return QColor(239, 68, 68)
         return QColor(245, 158, 11, 130)
 
@@ -279,52 +280,55 @@ class TopologyAndMatrixWidget(QWidget):
         col_base = QColor(71, 85, 105)
         col_blue = QColor(14, 165, 233)
         col_lock = QColor(148, 163, 184)
-        dock0 = bool(self.docked_mods[0]) if len(self.docked_mods) >= 1 else False
-        dock1 = bool(self.docked_mods[1]) if len(self.docked_mods) >= 2 else False
-        col_mod0 = self._mod_color(dock0)
-        col_mod1 = self._mod_color(dock1)
 
         if self.scene_id == SCENE_UR_SERIAL:
             title = f"UR-Style Tree ({self.active_dof}-DOF)"
+            i3, i4, i5 = self._is_inst(3), self._is_inst(4), self._is_inst(5)
             nodes = [
-                ("Base", 0.08, 0.56, col_base, False),
-                ("J1",   0.20, 0.56, col_blue, False),
-                ("J2",   0.33, 0.56, col_blue, False),
-                ("J3",   0.46, 0.56, col_lock if (self.lock_fault and self.reconfig_on) else col_blue,
+                ("Base", 0.07, 0.54, col_base, False),
+                ("J1",   0.19, 0.54, col_blue, False),
+                ("J2",   0.32, 0.54, col_blue, False),
+                ("J3",   0.45, 0.54, col_lock if (self.lock_fault and self.reconfig_on) else col_blue,
                  self.lock_fault and self.reconfig_on),
-                ("J4",   0.62, 0.38 if dock0 else 0.72, col_mod0, False),
-                ("J5",   0.76, 0.38 if dock0 else 0.72, col_mod0, False),
-                ("J6",   0.90, 0.38 if dock0 else 0.72, col_mod0, False),
+                ("J4",   0.60, 0.36 if i3 else 0.74, self._mod_color(3), False),
+                ("J5",   0.75, 0.36 if i4 else 0.74, self._mod_color(4), False),
+                ("J6",   0.90, 0.36 if i5 else 0.74, self._mod_color(5), False),
             ]
             edges = [
                 (0, 1, True, col_base), (1, 2, True, col_base), (2, 3, True, col_base),
-                (3, 4, dock0, col_mod0), (4, 5, True, col_mod0), (5, 6, True, col_mod0),
+                (3, 4, i3, self._mod_color(3)),
+                (4, 5, i4, self._mod_color(4)),
+                (5, 6, i5, self._mod_color(5)),
             ]
-            pay_anchor = 6 if dock0 else 3
+            pay_anchor = 6 if i5 else 3
 
         elif self.scene_id == SCENE_DUAL_BRANCH:
             title = f"Dual-Branch Y-Tree ({self.active_dof}-DOF)"
+            i5, i6, i7 = self._is_inst(5), self._is_inst(6), self._is_inst(7)
             nodes = [
                 ("B",  0.07, 0.54, col_base, False),
                 ("T1", 0.19, 0.54, col_blue, False),
                 ("T2", 0.32, 0.54, col_blue, False),
-                ("L1", 0.50, 0.28, col_blue, False),
-                ("L2", 0.69, 0.28, col_blue, False),
-                ("L3", 0.88, 0.28, col_lock if (self.lock_fault and self.reconfig_on) else col_blue,
+                ("L1", 0.50, 0.26, col_blue, False),
+                ("L2", 0.69, 0.26, col_blue, False),
+                ("L3", 0.88, 0.26, col_lock if (self.lock_fault and self.reconfig_on) else col_blue,
                  self.lock_fault and self.reconfig_on),
-                ("R1", 0.50, 0.80, col_mod0, False),
-                ("R2", 0.69, 0.80, col_mod0, False),
-                ("R3", 0.88, 0.80, col_mod0, False),
+                ("R1", 0.50, 0.78, self._mod_color(5), False),
+                ("R2", 0.69, 0.78, self._mod_color(6), False),
+                ("R3", 0.88, 0.78, self._mod_color(7), False),
             ]
             edges = [
                 (0, 1, True, col_base), (1, 2, True, col_base),
                 (2, 3, True, col_blue), (3, 4, True, col_blue), (4, 5, True, col_blue),
-                (2, 6, dock0, col_mod0), (6, 7, True, col_mod0), (7, 8, True, col_mod0),
+                (2, 6, i5, self._mod_color(5)),
+                (6, 7, i6, self._mod_color(6)),
+                (7, 8, i7, self._mod_color(7)),
             ]
-            pay_anchor = 8 if dock0 else 5
+            pay_anchor = 8 if i7 else 5
 
         else:
             title = f"X-Shape 4-Branch ({self.active_dof}-DOF)"
+            i6, i7, i8, i9 = self._is_inst(6), self._is_inst(7), self._is_inst(8), self._is_inst(9)
             nodes = [
                 ("Hub", 0.50, 0.54, col_base, False),
                 ("A1",  0.34, 0.36, col_blue, False),
@@ -332,18 +336,18 @@ class TopologyAndMatrixWidget(QWidget):
                  self.lock_fault and self.reconfig_on),
                 ("B1",  0.66, 0.72, col_blue, False),
                 ("B2",  0.82, 0.86, col_blue, False),
-                ("C1",  0.66, 0.36, col_mod0, False),
-                ("C2",  0.82, 0.20, col_mod0, False),
-                ("D1",  0.34, 0.72, col_mod1, False),
-                ("D2",  0.18, 0.86, col_mod1, False),
+                ("C1",  0.66, 0.36, self._mod_color(6), False),
+                ("C2",  0.82, 0.20, self._mod_color(7), False),
+                ("D1",  0.34, 0.72, self._mod_color(8), False),
+                ("D2",  0.18, 0.86, self._mod_color(9), False),
             ]
             edges = [
                 (0, 1, True, col_blue), (1, 2, True, col_blue),
                 (0, 3, True, col_blue), (3, 4, True, col_blue),
-                (0, 5, dock0, col_mod0), (5, 6, True, col_mod0),
-                (0, 7, dock1, col_mod1), (7, 8, True, col_mod1),
+                (0, 5, i6, self._mod_color(6)), (5, 6, i7, self._mod_color(7)),
+                (0, 7, i8, self._mod_color(8)), (7, 8, i9, self._mod_color(9)),
             ]
-            pay_anchor = 6 if dock0 else 2
+            pay_anchor = 6 if i7 else 2
 
         p.setPen(QColor(30, 41, 59))
         p.setFont(QFont("Sans", 9, QFont.Bold))
@@ -571,23 +575,22 @@ class MuJoCoViewport(QOpenGLWidget):
         self.set_preset_camera(SCENE_UR_SERIAL)
 
     def set_preset_camera(self, scene_id: int):
-        """Frames the entire assembly workcell: Large Carrier Arm + Staging Table + Target Robot."""
         self.cam.type = int(mujoco.mjtCamera.mjCAMERA_FREE)
         if scene_id == SCENE_DUAL_BRANCH:
             self.cam.distance = 3.25
             self.cam.azimuth = 128.0
             self.cam.elevation = -21.0
-            self.cam.lookat[:] = [-0.30, -0.14, 0.64]
+            self.cam.lookat[:] = [-0.28, -0.22, 0.62]
         elif scene_id == SCENE_X_QUAD_BRANCH:
             self.cam.distance = 3.35
             self.cam.azimuth = 126.0
             self.cam.elevation = -25.0
-            self.cam.lookat[:] = [-0.32, -0.16, 0.58]
+            self.cam.lookat[:] = [-0.30, -0.24, 0.56]
         else:
             self.cam.distance = 3.20
             self.cam.azimuth = 124.0
             self.cam.elevation = -20.0
-            self.cam.lookat[:] = [-0.26, -0.12, 0.62]
+            self.cam.lookat[:] = [-0.24, -0.20, 0.60]
 
     def bind_model(self, model: mujoco.MjModel, data: mujoco.MjData):
         self.model = model
@@ -654,17 +657,16 @@ class MuJoCoViewport(QOpenGLWidget):
 
 
 # ============================================================================
-# 5. Main Showcase Application (Carrier-Assembled 3-Config PIL Verification)
+# 5. Main Showcase Application (Joint-by-Joint Assembly + Sine Tracking PIL)
 # ============================================================================
 class TopologyShowcaseWindow(QMainWindow):
-    POSE_MOVE_DUR = 1.8
-    POSE_HOLD_DUR = 0.7
-    SETTLE_DUR = 0.85
+    SINE_RAMP_DUR = 1.2
+    SETTLE_DUR = 0.80
 
     def __init__(self, init_transport="udp", init_host="127.0.0.1", init_port=5600, init_scene=0):
         super().__init__()
         self.setWindowTitle(
-            f"RDL Dynamic Topology Reconstruction - Industrial Carrier-Assembled PIL Showcase ({QT_BINDING})"
+            f"RDL Joint-by-Joint Dynamic Topology Reconstruction - PIL Showcase ({QT_BINDING})"
         )
         self.resize(1500, 920)
 
@@ -672,9 +674,8 @@ class TopologyShowcaseWindow(QMainWindow):
         self.transport_client = RdlTransportClient()
         self.mesh_assets = load_mesh_assets()
 
-        # Scene & interactive topology state
         self.scene_id = int(init_scene) if init_scene in (0, 1, 2) else SCENE_UR_SERIAL
-        self.docked_mods: List[bool] = [False]
+        self.docked_mods: List[bool] = [False, False, False]
         self.lock_fault = False
         self.locked_joint_angle = 0.0
         self.payload_on = False
@@ -687,12 +688,9 @@ class TopologyShowcaseWindow(QMainWindow):
         self.pending_event_marker = False
         self.seq_counter = 0
 
-        # Auto-cycle & manual carrier assembly coordination state
         self.auto_phase = "CARRIER_ASSEMBLE"
-        self.phase_timer = 0.0
-        self.pose_idx = 0
-        self.pose_timer = 0.0
-        self.manual_action: Optional[str] = None  # None | "SETTLE_THEN_ASSEMBLE" | "SETTLE_THEN_DISASSEMBLE" | "CARRIER_BUSY"
+        self.sine_time = 0.0
+        self.manual_action: Optional[str] = None
         self.manual_settle_t = 0.0
         self.manual_q_start = np.zeros(MAX_JOINTS, dtype=np.float64)
         self._last_btn_state = None
@@ -705,7 +703,9 @@ class TopologyShowcaseWindow(QMainWindow):
 
         self.latest_rdl = {
             "applied_scene_id": self.scene_id,
-            "active_dof": 3, "applied_epoch": 0, "applied_flags": TOPO_FLAG_RECONFIG_ENABLED,
+            "active_dof": 3, "applied_epoch": 0,
+            "applied_flags": TOPO_FLAG_RECONFIG_ENABLED,
+            "applied_joint_mask": BASE_MASKS[self.scene_id],
             "rt_drop_count": 0, "rt_heap_allocs": 0,
             "tau_cmd": np.zeros(MAX_JOINTS), "tau_grav": np.zeros(MAX_JOINTS), "M": np.eye(MAX_JOINTS),
             "t_dyn_us": 0.0, "t_dyn_avg_us": 0.0, "t_dyn_wcet_us": 0.0,
@@ -732,7 +732,7 @@ class TopologyShowcaseWindow(QMainWindow):
         self.gui_timer.start(33)
 
     # ------------------------------------------------------------------
-    # Scene Loader & Metadata Resolver
+    # Scene Loader & Per-Joint Ancestor Metadata (Exact Virtual-Work Check)
     # ------------------------------------------------------------------
     def _build_scene_metadata_unlocked(self, scene_id: int) -> Dict:
         m = self.model
@@ -741,99 +741,117 @@ class TopologyShowcaseWindow(QMainWindow):
         if scene_id == SCENE_UR_SERIAL:
             n_jnt = 6
             fault_j = 2
+            payload_tip_joint = 5
             base_jnts = [0, 1, 2]
-            mod_jnts = [3, 4, 5]
             q_dock = np.array([0.00, -math.pi / 3.0, math.pi / 3.0, 0.0, 0.0, 0.0, 0, 0, 0, 0], dtype=np.float64)
-            test_poses = [
-                ("Pose 1: Ready",          q_dock.copy()),
-                ("Pose 2: High Reach",     np.array([ 0.35, -1.30,  0.75,  0.55,  0.40,  0.00, 0, 0, 0, 0], dtype=np.float64)),
-                ("Pose 3: Front Work",     np.array([-0.35, -0.78,  1.28, -0.50, -0.45,  0.65, 0, 0, 0, 0], dtype=np.float64)),
-                ("Pose 4: Folded Inspect", np.array([ 0.15, -1.15,  1.55,  0.40,  0.35, -0.65, 0, 0, 0, 0], dtype=np.float64)),
+            sine_spec = {
+                "bias":  np.array([0.00,  0.00,  0.05,  0.00,  0.00,  0.00, 0, 0, 0, 0], dtype=np.float64),
+                "amp":   np.array([0.38,  0.24,  0.30,  0.48,  0.50,  0.65, 0, 0, 0, 0], dtype=np.float64),
+                "freq":  np.array([0.22,  0.26,  0.30,  0.34,  0.38,  0.42, 0, 0, 0, 0], dtype=np.float64),
+                "phase": np.array([0.00,  0.40,  0.80,  1.20,  1.60,  2.00, 0, 0, 0, 0], dtype=np.float64),
+            }
+            # (body_name, required_mod_idx (-1=base), ancestor_physical_joints)
+            body_ancestors = [
+                ("link1",          -1, [0]),
+                ("link2",          -1, [0, 1]),
+                ("link3",          -1, [0, 1, 2]),
+                ("payload_base",   -1, [0, 1, 2]),
+                ("mod_0_base",      0, [0, 1, 2]),
+                ("link4",           0, [0, 1, 2, 3]),
+                ("mod_1_base",      1, [0, 1, 2, 3]),
+                ("link5",           1, [0, 1, 2, 3, 4]),
+                ("mod_2_base",      2, [0, 1, 2, 3, 4]),
+                ("link6",           2, [0, 1, 2, 3, 4, 5]),
+                ("payload_docked",  2, [0, 1, 2, 3, 4, 5]),
             ]
-            base_bodies = ["link1", "link2", "link3", "payload_base"]
-            # (body_name, arm_jac_body, mod_idx, mod_branch_jnts_or_None)
-            docked_bodies = [
-                ("mod_0_base", "link3", 0, None),
-                ("link4", "link3", 0, [3, 4, 5]),
-                ("link5", "link3", 0, [3, 4, 5]),
-                ("link6", "link3", 0, [3, 4, 5]),
-                ("payload_docked", "link3", 0, [3, 4, 5]),
-            ]
-            overlay_edges = [
-                (0, 1, -1), (1, 2, -1), (2, 3, 0), (3, 4, 0), (4, 5, 0)
-            ]
-            ee_geoms = [("ee_tip_0", 5, 0)]
+            overlay_edges = [(0, 1, -1), (1, 2, -1), (2, 3, 0), (3, 4, 1), (4, 5, 2)]
+            ee_geoms = [("ee_tip_0", 5, 2)]
 
         elif scene_id == SCENE_DUAL_BRANCH:
             n_jnt = 8
             fault_j = 4
+            payload_tip_joint = 7
             base_jnts = [0, 1, 2, 3, 4]
-            mod_jnts = [5, 6, 7]
             q_dock = np.array([0.00, 0.00, -0.35, 0.20, 0.55, 0.0, 0.0, 0.0, 0, 0], dtype=np.float64)
-            test_poses = [
-                ("Pose 1: Ready",            q_dock.copy()),
-                ("Pose 2: Dual Reach",       np.array([ 0.00,  0.12, -0.55,  0.08, 0.35, -0.55, -0.08, 0.35, 0, 0], dtype=np.float64)),
-                ("Pose 3: Torso Turn Lift",  np.array([ 0.35, -0.10, -0.75,  0.35, 0.85, -0.45, -0.25, 0.65, 0, 0], dtype=np.float64)),
-                ("Pose 4: Balanced Spread",  np.array([-0.30,  0.05, -0.45,  0.45, 0.75, -0.45, -0.45, 0.75, 0, 0], dtype=np.float64)),
-            ]
-            base_bodies = ["torso_yaw_body", "torso_pitch_body", "l_shoulder", "l_upper", "l_forearm", "payload_base"]
-            docked_bodies = [
-                ("mod_0_base", "torso_pitch_body", 0, None),
-                ("r_shoulder", "torso_pitch_body", 0, [5, 6, 7]),
-                ("r_upper", "torso_pitch_body", 0, [5, 6, 7]),
-                ("r_forearm", "torso_pitch_body", 0, [5, 6, 7]),
-                ("payload_docked", "torso_pitch_body", 0, [5, 6, 7]),
+            sine_spec = {
+                "bias":  np.array([0.00,  0.02, -0.18,  0.08,  0.08, -0.45, -0.25,  0.55, 0, 0], dtype=np.float64),
+                "amp":   np.array([0.32,  0.10,  0.20,  0.16,  0.22,  0.18,  0.16,  0.22, 0, 0], dtype=np.float64),
+                "freq":  np.array([0.20,  0.24,  0.28,  0.32,  0.36,  0.28,  0.32,  0.36, 0, 0], dtype=np.float64),
+                "phase": np.array([0.00,  0.50,  0.00,  0.70,  1.20,  1.57,  2.20,  2.80, 0, 0], dtype=np.float64),
+            }
+            body_ancestors = [
+                ("torso_yaw_body",   -1, [0]),
+                ("torso_pitch_body", -1, [0, 1]),
+                ("l_shoulder",       -1, [0, 1, 2]),
+                ("l_upper",          -1, [0, 1, 2, 3]),
+                ("l_forearm",        -1, [0, 1, 2, 3, 4]),
+                ("payload_base",     -1, [0, 1, 2, 3, 4]),
+                ("mod_0_base",        0, [0, 1]),
+                ("r_shoulder",        0, [0, 1, 5]),
+                ("mod_1_base",        1, [0, 1, 5]),
+                ("r_upper",           1, [0, 1, 5, 6]),
+                ("mod_2_base",        2, [0, 1, 5, 6]),
+                ("r_forearm",         2, [0, 1, 5, 6, 7]),
+                ("payload_docked",    2, [0, 1, 5, 6, 7]),
             ]
             overlay_edges = [
                 (0, 1, -1), (1, 2, -1), (2, 3, -1), (3, 4, -1),
-                (1, 5, 0), (5, 6, 0), (6, 7, 0),
+                (1, 5, 0), (5, 6, 1), (6, 7, 2),
             ]
-            ee_geoms = [("ee_tip_0", 4, -1), ("ee_tip_1", 7, 0)]
+            ee_geoms = [("ee_tip_0", 4, -1), ("ee_tip_1", 7, 2)]
 
         else:  # SCENE_X_QUAD_BRANCH
             n_jnt = 10
             fault_j = 3
+            payload_tip_joint = 7
             base_jnts = [0, 1, 2, 3, 4, 5]
-            mod_jnts = [6, 7, 8, 9]
             q_dock = np.array([0.00, 0.00, -0.35, 0.55, -0.35, 0.55, 0.0, 0.0, 0.0, 0.0], dtype=np.float64)
-            test_poses = [
-                ("Pose 1: Ready",             q_dock.copy()),
-                ("Pose 2: 4-Limb Elevated",   np.array([ 0.25,  0.00, -0.65, 0.45, -0.65, 0.45, -0.65, 0.45, -0.65, 0.45], dtype=np.float64)),
-                ("Pose 3: Hub Pitch Balance", np.array([-0.25,  0.14, -0.25, 0.75, -0.55, 0.40, -0.25, 0.75, -0.55, 0.40], dtype=np.float64)),
-                ("Pose 4: Compact Fold",      np.array([ 0.00, -0.10, -0.50, 0.95, -0.50, 0.95, -0.50, 0.95, -0.50, 0.95], dtype=np.float64)),
-            ]
-            base_bodies = ["hub_yaw_body", "hub_pitch_body", "armA_l1", "armA_l2", "armB_l1", "armB_l2", "payload_base"]
-            docked_bodies = [
-                ("mod_0_base", "hub_pitch_body", 0, None),
-                ("armC_l1", "hub_pitch_body", 0, [6, 7]),
-                ("armC_l2", "hub_pitch_body", 0, [6, 7]),
-                ("payload_docked", "hub_pitch_body", 0, [6, 7]),
-                ("mod_1_base", "hub_pitch_body", 1, None),
-                ("armD_l1", "hub_pitch_body", 1, [8, 9]),
-                ("armD_l2", "hub_pitch_body", 1, [8, 9]),
+            sine_spec = {
+                "bias":  np.array([0.00,  0.02, -0.10,  0.10, -0.10,  0.10, -0.45,  0.65, -0.45,  0.65], dtype=np.float64),
+                "amp":   np.array([0.26,  0.10,  0.18,  0.22,  0.18,  0.22,  0.18,  0.22,  0.18,  0.22], dtype=np.float64),
+                "freq":  np.array([0.20,  0.24,  0.28,  0.34,  0.30,  0.36,  0.28,  0.34,  0.30,  0.36], dtype=np.float64),
+                "phase": np.array([0.00,  0.50,  0.00,  0.60,  1.57,  2.10,  0.80,  1.40,  2.40,  3.00], dtype=np.float64),
+            }
+            body_ancestors = [
+                ("hub_yaw_body",   -1, [0]),
+                ("hub_pitch_body", -1, [0, 1]),
+                ("armA_l1",        -1, [0, 1, 2]),
+                ("armA_l2",        -1, [0, 1, 2, 3]),
+                ("payload_base",   -1, [0, 1, 2, 3]),
+                ("armB_l1",        -1, [0, 1, 4]),
+                ("armB_l2",        -1, [0, 1, 4, 5]),
+                ("mod_0_base",      0, [0, 1]),
+                ("armC_l1",         0, [0, 1, 6]),
+                ("mod_1_base",      1, [0, 1, 6]),
+                ("armC_l2",         1, [0, 1, 6, 7]),
+                ("payload_docked",  1, [0, 1, 6, 7]),
+                ("mod_2_base",      2, [0, 1]),
+                ("armD_l1",         2, [0, 1, 8]),
+                ("mod_3_base",      3, [0, 1, 8]),
+                ("armD_l2",         3, [0, 1, 8, 9]),
             ]
             overlay_edges = [
                 (0, 1, -1),
                 (1, 2, -1), (2, 3, -1),
                 (1, 4, -1), (4, 5, -1),
-                (1, 6, 0),  (6, 7, 0),
-                (1, 8, 1),  (8, 9, 1),
+                (1, 6, 0),  (6, 7, 1),
+                (1, 8, 2),  (8, 9, 3),
             ]
-            ee_geoms = [("ee_tip_0", 3, -1), ("ee_tip_1", 5, -1), ("ee_tip_2", 7, 0), ("ee_tip_3", 9, 1)]
+            ee_geoms = [("ee_tip_0", 3, -1), ("ee_tip_1", 5, -1), ("ee_tip_2", 7, 1), ("ee_tip_3", 9, 3)]
 
         return {
             "specs": specs,
             "n_mods": len(specs),
             "n_jnt": n_jnt,
             "fault_j": fault_j,
+            "payload_tip_joint": payload_tip_joint,
             "base_jnts": base_jnts,
-            "mod_jnts": mod_jnts,
             "mod_jnt_groups": [list(sp["mod_jnts"]) for sp in specs],
             "qpos_ids": [int(m.joint(f"j{i}").qposadr[0]) for i in range(n_jnt)],
             "dof_ids":  [int(m.joint(f"j{i}").dofadr[0]) for i in range(n_jnt)],
             "jnt_ids":  [int(m.joint(f"j{i}").id) for i in range(n_jnt)],
             "q_dock": q_dock,
-            "test_poses": test_poses,
+            "sine_spec": sine_spec,
             "lock_eq_id": int(mujoco.mj_name2id(m, int(mujoco.mjtObj.mjOBJ_EQUALITY), "lock_fault")),
             "body_pay_base":     int(m.body("payload_base").id),
             "body_pay_docked":   int(m.body("payload_docked").id),
@@ -842,8 +860,7 @@ class TopologyShowcaseWindow(QMainWindow):
             "geom_pay_docked":   int(m.geom("payload_docked_geom").id),
             "geom_pay_docked_b": int(m.geom("payload_docked_band").id),
             "geom_fault":        int(m.geom("fault_joint_geom").id),
-            "base_body_ids":     [int(m.body(b).id) for b in base_bodies],
-            "docked_bodies":     [(int(m.body(b).id), int(m.body(jb).id), midx, md) for b, jb, midx, md in docked_bodies],
+            "body_ancestors":    [(int(m.body(b).id), midx, anc) for b, midx, anc in body_ancestors],
             "overlay_edges":     overlay_edges,
             "ee_geoms":          [(int(m.geom(g).id), j_idx, midx) for g, j_idx, midx in ee_geoms],
         }
@@ -907,8 +924,8 @@ class TopologyShowcaseWindow(QMainWindow):
         net_lay.addWidget(self.lbl_link, 1, 0, 1, 7)
         panel.addWidget(net_grp)
 
-        # Area 2: Robot Configuration Dropdown + Interactive Topology Console
-        topo_grp = QGroupBox("2. Robot Configuration & Carrier-Robot Assembly Console")
+        # Area 2: Robot Configuration & Single-Joint Assembly Console
+        topo_grp = QGroupBox("2. Robot Config & Joint-by-Joint Assembly Console")
         topo_lay = QGridLayout(topo_grp)
         for col in range(3):
             topo_lay.setColumnStretch(col, 1)
@@ -919,7 +936,7 @@ class TopologyShowcaseWindow(QMainWindow):
         self.cmb_scene.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.cmb_scene.currentIndexChanged.connect(self.on_scene_changed)
 
-        self.chk_auto = QCheckBox("Auto Assemble & Test")
+        self.chk_auto = QCheckBox("Auto 1-by-1 & Sine")
         self.chk_auto.setChecked(True)
         self.chk_auto.toggled.connect(self._on_auto_toggled)
 
@@ -930,18 +947,20 @@ class TopologyShowcaseWindow(QMainWindow):
         btn_reset = QPushButton("Reset Cell")
         btn_reset.clicked.connect(self.reset_simulation)
 
-        self.btn_dock = QPushButton("Carrier Assemble")
+        self.btn_step_joint = QPushButton("Install +1 Joint")
+        self.btn_dock_all = QPushButton("Assemble All / Undock")
         self.btn_lock_fault = QPushButton("Lock Fault Joint")
         self.btn_payload = QPushButton("Attach 5kg Payload")
         self.btn_reconfig = QPushButton("RDL Dynamic Reconfig: ON")
         self.btn_gravity = QPushButton("Gravity: Ground (-9.81)")
 
-        for b in (btn_reset, self.btn_dock, self.btn_lock_fault,
-                  self.btn_payload, self.btn_reconfig, self.btn_gravity):
+        for b in (btn_reset, self.btn_step_joint, self.btn_dock_all,
+                  self.btn_lock_fault, self.btn_payload, self.btn_reconfig, self.btn_gravity):
             b.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             b.setFixedHeight(28)
 
-        self.btn_dock.clicked.connect(self.toggle_dock_manual)
+        self.btn_step_joint.clicked.connect(self.on_install_next_joint)
+        self.btn_dock_all.clicked.connect(self.toggle_dock_manual)
         self.btn_lock_fault.clicked.connect(self.toggle_lock_fault)
         self.btn_payload.clicked.connect(self.toggle_payload)
         self.btn_reconfig.clicked.connect(self.toggle_reconfig)
@@ -952,10 +971,11 @@ class TopologyShowcaseWindow(QMainWindow):
         topo_lay.addWidget(self.chk_auto, 1, 0)
         topo_lay.addWidget(self.chk_skeleton, 1, 1)
         topo_lay.addWidget(btn_reset, 1, 2)
-        topo_lay.addWidget(self.btn_dock, 2, 0)
-        topo_lay.addWidget(self.btn_lock_fault, 2, 1)
-        topo_lay.addWidget(self.btn_payload, 2, 2)
-        topo_lay.addWidget(self.btn_reconfig, 3, 0, 1, 2)
+        topo_lay.addWidget(self.btn_step_joint, 2, 0)
+        topo_lay.addWidget(self.btn_dock_all, 2, 1)
+        topo_lay.addWidget(self.btn_lock_fault, 2, 2)
+        topo_lay.addWidget(self.btn_reconfig, 3, 0)
+        topo_lay.addWidget(self.btn_payload, 3, 1)
         topo_lay.addWidget(self.btn_gravity, 3, 2)
         panel.addWidget(topo_grp)
 
@@ -991,23 +1011,33 @@ class TopologyShowcaseWindow(QMainWindow):
         conc_lay.addWidget(btn_export)
         panel.addWidget(conc_grp)
 
+    def _current_installed_mask_unlocked(self) -> int:
+        mask = BASE_MASKS[self.scene_id]
+        for i, is_d in enumerate(self.docked_mods):
+            if is_d:
+                mask |= (1 << self.meta["specs"][i]["joint_idx"])
+        return mask
+
     def _refresh_button_styles(self):
-        any_docked = any(self.docked_mods)
+        n_inst = sum(1 for d in self.docked_mods if d)
+        n_tot = len(self.docked_mods)
         carrier_busy = self.carrier is not None and self.carrier.is_busy
-        state_key = (self.scene_id, any_docked, carrier_busy, self.lock_fault,
+        state_key = (self.scene_id, n_inst, n_tot, carrier_busy, self.lock_fault,
                      self.payload_on, self.space_mode, self.reconfig_on)
         if state_key == self._last_btn_state:
             return
         self._last_btn_state = state_key
 
         if carrier_busy:
-            self.btn_dock.setText("Carrier Working...")
-        elif self.scene_id == SCENE_UR_SERIAL:
-            self.btn_dock.setText("Carrier Undock Wrist" if any_docked else "Carrier Dock Wrist")
-        elif self.scene_id == SCENE_DUAL_BRANCH:
-            self.btn_dock.setText("Carrier Undock R-Arm" if any_docked else "Carrier Dock R-Arm")
+            self.btn_step_joint.setText("Carrier Busy...")
+            self.btn_dock_all.setText("Carrier Busy...")
         else:
-            self.btn_dock.setText("Carrier Undock C&D" if any_docked else "Carrier Dock C&D")
+            if n_inst < n_tot:
+                nxt_lbl = self.meta["specs"][n_inst]["label"].split()[0]
+                self.btn_step_joint.setText(f"Install +1 ({nxt_lbl})")
+            else:
+                self.btn_step_joint.setText("All Joints Installed")
+            self.btn_dock_all.setText("Undock All (1-by-1)" if n_inst > 0 else "Assemble All (1-by-1)")
 
         if self.scene_id == SCENE_UR_SERIAL:
             self.btn_lock_fault.setText("Unlock Elbow J3" if self.lock_fault else "Lock Elbow J3 (-1)")
@@ -1016,14 +1046,14 @@ class TopologyShowcaseWindow(QMainWindow):
         else:
             self.btn_lock_fault.setText("Unlock Arm-A Elbow" if self.lock_fault else "Lock Arm-A Elbow (-1)")
 
-        self.btn_payload.setText("Detach 5kg Payload" if self.payload_on else "Attach 5kg Payload")
-        self.btn_gravity.setText("Gravity: Space (0g)" if self.space_mode else "Gravity: Ground (-9.81)")
+        self.btn_payload.setText("Detach 5kg" if self.payload_on else "Attach 5kg")
+        self.btn_gravity.setText("Space (0g)" if self.space_mode else "Ground (-9.81)")
 
         if self.reconfig_on:
-            self.btn_reconfig.setText("RDL Dynamic Reconfig: ON (Active)")
+            self.btn_reconfig.setText("RDL Reconfig: ON")
             self.btn_reconfig.setStyleSheet("background-color: #10b981; color: white; font-weight: bold;")
         else:
-            self.btn_reconfig.setText("RDL Dynamic Reconfig: OFF (A/B Unmodeled!)")
+            self.btn_reconfig.setText("RDL Reconfig: OFF")
             self.btn_reconfig.setStyleSheet("background-color: #ef4444; color: white; font-weight: bold;")
 
     def on_scene_changed(self, idx: int):
@@ -1046,17 +1076,14 @@ class TopologyShowcaseWindow(QMainWindow):
             self.manual_action = None
             if self.auto_cycle:
                 if all(self.docked_mods):
-                    self.auto_phase = "POSTURE_TEST"
-                    self.pose_idx = 0
-                    self.pose_timer = 0.0
+                    self.auto_phase = "SINE_TRACK_TEST"
+                    self.sine_time = 0.0
                 else:
                     self.auto_phase = "CARRIER_ASSEMBLE"
                     if self.carrier is not None and not self.carrier.is_busy:
                         self.carrier.queue_assemble_all(self.docked_mods)
-                self.phase_timer = 0.0
             else:
-                self.pose_idx = 0
-                self.pose_timer = 0.0
+                self.sine_time = 0.0
 
     def _on_skeleton_toggled(self, checked: bool):
         with self.sim_lock:
@@ -1067,25 +1094,24 @@ class TopologyShowcaseWindow(QMainWindow):
         self.pending_event_marker = True
 
     def _apply_payload_mass_unlocked(self):
-        mod0_docked = bool(self.docked_mods[0]) if self.docked_mods else False
-        m_base = self.payload_mass if (self.payload_on and not mod0_docked) else 1e-6
-        m_dock = self.payload_mass if (self.payload_on and mod0_docked) else 1e-6
+        mask = self._current_installed_mask_unlocked()
+        tip_installed = bool(mask & (1 << self.meta["payload_tip_joint"]))
+        m_base = self.payload_mass if (self.payload_on and not tip_installed) else 1e-6
+        m_dock = self.payload_mass if (self.payload_on and tip_installed) else 1e-6
         i_b = 0.4 * m_base * (0.055 ** 2)
         i_d = 0.4 * m_dock * (0.055 ** 2)
 
         self.model.body_mass[self.meta["body_pay_base"]] = m_base
         self.model.body_inertia[self.meta["body_pay_base"]] = [i_b, i_b, i_b]
-        a_base = 1.0 if (self.payload_on and not mod0_docked) else 0.0
+        a_base = 1.0 if (self.payload_on and not tip_installed) else 0.0
         self.model.geom_rgba[self.meta["geom_pay_base"], 3] = a_base
         self.model.geom_rgba[self.meta["geom_pay_base_b"], 3] = a_base
 
         self.model.body_mass[self.meta["body_pay_docked"]] = m_dock
         self.model.body_inertia[self.meta["body_pay_docked"]] = [i_d, i_d, i_d]
-        a_dock = 1.0 if (self.payload_on and mod0_docked) else 0.0
+        a_dock = 1.0 if (self.payload_on and tip_installed) else 0.0
         self.model.geom_rgba[self.meta["geom_pay_docked"], 3] = a_dock
         self.model.geom_rgba[self.meta["geom_pay_docked_b"], 3] = a_dock
-        # IMPORTANT: mj_setConst overwrites the passed MjData.qpos with qpos0!
-        # Always pass a dedicated scratch MjData so live simulation state is never reset.
         if self._const_data is not None:
             mujoco.mj_setConst(self.model, self._const_data)
 
@@ -1099,7 +1125,6 @@ class TopologyShowcaseWindow(QMainWindow):
         mujoco.mj_resetData(self.model, self.data)
         self.model.opt.gravity[:] = [0.0, 0.0, 0.0 if self.space_mode else -9.81]
 
-        # Start target modular robot in its clean assembly-ready pose (NOT self-assembling!)
         for i in range(self.meta["n_jnt"]):
             self.data.qpos[self.meta["qpos_ids"][i]] = self.meta["q_dock"][i]
 
@@ -1119,9 +1144,7 @@ class TopologyShowcaseWindow(QMainWindow):
         self.max_track_err_off = 0.0
 
         self.auto_phase = "CARRIER_ASSEMBLE"
-        self.phase_timer = 0.0
-        self.pose_idx = 0
-        self.pose_timer = 0.0
+        self.sine_time = 0.0
         self.manual_action = None
         if self.auto_cycle and self.carrier is not None:
             self.carrier.queue_assemble_all(self.docked_mods)
@@ -1134,7 +1157,7 @@ class TopologyShowcaseWindow(QMainWindow):
         self.wave_widget.clear()
         self._refresh_button_styles()
 
-    def toggle_dock_manual(self):
+    def _begin_manual_carrier_action(self, action_name: str):
         with self.sim_lock:
             if self.carrier is None or self.carrier.is_busy:
                 return
@@ -1143,15 +1166,22 @@ class TopologyShowcaseWindow(QMainWindow):
             self.chk_auto.setChecked(False)
             self.chk_auto.blockSignals(False)
 
-            # Capture current target robot pose and settle smoothly to assembly-ready pose before carrier moves in
             for i in range(self.meta["n_jnt"]):
                 self.manual_q_start[i] = float(self.data.qpos[self.meta["qpos_ids"][i]])
             self.manual_settle_t = 0.0
-            if any(self.docked_mods):
-                self.manual_action = "SETTLE_THEN_DISASSEMBLE"
-            else:
-                self.manual_action = "SETTLE_THEN_ASSEMBLE"
+            self.manual_action = action_name
         self._refresh_button_styles()
+
+    def on_install_next_joint(self):
+        if all(self.docked_mods):
+            return
+        self._begin_manual_carrier_action("SETTLE_THEN_INSTALL_ONE")
+
+    def toggle_dock_manual(self):
+        if any(self.docked_mods):
+            self._begin_manual_carrier_action("SETTLE_THEN_DISASSEMBLE")
+        else:
+            self._begin_manual_carrier_action("SETTLE_THEN_ASSEMBLE_ALL")
 
     def toggle_lock_fault(self):
         with self.sim_lock:
@@ -1189,81 +1219,77 @@ class TopologyShowcaseWindow(QMainWindow):
         self._refresh_button_styles()
 
     # ------------------------------------------------------------------
-    # Exact MuJoCo Ground-Truth Gravity Torque via Geometric Jacobians
+    # Exact Virtual-Work Ground-Truth Gravity Torque Across Chained Welds
     # ------------------------------------------------------------------
     def _compute_mj_ground_truth_gravity_unlocked(self) -> np.ndarray:
+        """
+        Computes exact generalized gravity torque tau_g[k] for every active revolute joint k
+        using live MuJoCo world anchors, joint axes, and body CoM positions:
+            tau_g[k] = -sum_{B in subtree(k)} (a_k x (p_B - o_k)) . (m_B * g)
+        Exact across arbitrary chains of single-joint <weld> constraints!
+        """
         grav = np.array(self.model.opt.gravity, dtype=np.float64)
         tau_g = np.zeros(MAX_JOINTS, dtype=np.float64)
         if np.linalg.norm(grav) < 1e-9:
             return tau_g
 
-        jacp = np.zeros((3, int(self.model.nv)), dtype=np.float64)
-        base_jnts = self.meta["base_jnts"]
-        dof_ids = self.meta["dof_ids"]
+        jnt_ids = self.meta["jnt_ids"]
+        anchors = [self.data.xanchor[jid] for jid in jnt_ids]
+        axes = [self.data.xaxis[jid] for jid in jnt_ids]
 
-        for bid in self.meta["base_body_ids"]:
-            m_b = float(self.model.body_mass[bid])
-            if m_b <= 1e-5:
-                continue
-            pt = self.data.xipos[bid]
-            fg = m_b * grav
-            mujoco.mj_jac(self.model, self.data, jacp, None, pt, bid)
-            for j in base_jnts:
-                tau_g[j] -= float(jacp[:, dof_ids[j]] @ fg)
-
-        for bid, parent_jac_bid, midx, branch_jnts in self.meta["docked_bodies"]:
-            if not (midx < len(self.docked_mods) and self.docked_mods[midx]):
+        for bid, req_mod_idx, anc_jnts in self.meta["body_ancestors"]:
+            if req_mod_idx >= 0 and not self.docked_mods[req_mod_idx]:
                 continue
             m_b = float(self.model.body_mass[bid])
             if m_b <= 1e-5:
                 continue
-            pt = self.data.xipos[bid]
+            p_b = self.data.xipos[bid]
             fg = m_b * grav
-            mujoco.mj_jac(self.model, self.data, jacp, None, pt, parent_jac_bid)
-            for j in base_jnts:
-                tau_g[j] -= float(jacp[:, dof_ids[j]] @ fg)
-            if branch_jnts:
-                mujoco.mj_jac(self.model, self.data, jacp, None, pt, bid)
-                for j in branch_jnts:
-                    tau_g[j] -= float(jacp[:, dof_ids[j]] @ fg)
+            for k in anc_jnts:
+                r = p_b - anchors[k]
+                tau_g[k] -= float(np.dot(np.cross(axes[k], r), fg))
 
         return tau_g
 
     # ------------------------------------------------------------------
-    # Multi-Scene Standard Posture Dynamics Test & Carrier Coordination
+    # Multi-Scene C2-Smooth Sinusoidal Trajectory Tracking Test
     # ------------------------------------------------------------------
-    def _eval_preset_posture_test_unlocked(self, dt: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
-        """Smoothly transitions through standard preset robot postures with dwell holds."""
-        poses = self.meta["test_poses"]
-        n_poses = len(poses)
+    def _eval_sine_tracking_test_unlocked(self, dt: float) -> Tuple[np.ndarray, np.ndarray, np.ndarray, str]:
         n_jnt = self.meta["n_jnt"]
-        q_des = self.meta["q_dock"].copy()
+        q_dock = self.meta["q_dock"]
+        spec = self.meta["sine_spec"]
+        bias, amp, freq, phase = spec["bias"], spec["amp"], spec["freq"], spec["phase"]
+
+        self.sine_time += dt
+        t = self.sine_time
+
+        if t < self.SINE_RAMP_DUR:
+            r, dr_ds, d2r_ds2 = min_jerk(t / self.SINE_RAMP_DUR)
+            rd = dr_ds / self.SINE_RAMP_DUR
+            rdd = d2r_ds2 / (self.SINE_RAMP_DUR ** 2)
+            label = f"Sine Ramp-In (t={t:.1f}s)"
+        else:
+            r, rd, rdd = 1.0, 0.0, 0.0
+            label = f"Sine Tracking (t={t:.1f}s)"
+
+        q_des = q_dock.copy()
         qd_des = np.zeros(MAX_JOINTS, dtype=np.float64)
         qdd_des = np.zeros(MAX_JOINTS, dtype=np.float64)
 
-        seg_total = self.POSE_MOVE_DUR + self.POSE_HOLD_DUR
-        self.pose_timer += dt
-        if self.pose_timer >= seg_total:
-            self.pose_timer -= seg_total
-            self.pose_idx = (self.pose_idx + 1) % n_poses
+        for i in range(n_jnt):
+            w = 2.0 * math.pi * float(freq[i])
+            ang = w * t + float(phase[i])
+            s_val = math.sin(ang)
+            c_val = math.cos(ang)
 
-        src_q = poses[self.pose_idx][1]
-        nxt_idx = (self.pose_idx + 1) % n_poses
-        dst_name, dst_q = poses[nxt_idx]
+            g = float(bias[i]) + float(amp[i]) * s_val
+            gd = float(amp[i]) * w * c_val
+            gdd = -float(amp[i]) * (w ** 2) * s_val
 
-        if self.pose_timer < self.POSE_MOVE_DUR:
-            s, vs, acc_s = min_jerk(self.pose_timer / self.POSE_MOVE_DUR)
-            for i in range(n_jnt):
-                dq = dst_q[i] - src_q[i]
-                q_des[i] = src_q[i] + s * dq
-                qd_des[i] = (vs / self.POSE_MOVE_DUR) * dq
-                qdd_des[i] = (acc_s / (self.POSE_MOVE_DUR ** 2)) * dq
-            label = f"Dynamics Test -> {dst_name}"
-        else:
-            q_des[:n_jnt] = dst_q[:n_jnt]
-            label = f"Dynamics Hold @ {dst_name}"
+            q_des[i] = float(q_dock[i]) + r * g
+            qd_des[i] = rd * g + r * gd
+            qdd_des[i] = rdd * g + 2.0 * rd * gd + r * gdd
 
-        # Keep undocked modular joints safely at 0.0
         for m_i, grp in enumerate(self.meta["mod_jnt_groups"]):
             if not self.docked_mods[m_i]:
                 for j in grp:
@@ -1281,7 +1307,7 @@ class TopologyShowcaseWindow(QMainWindow):
         qdd_des = np.zeros(MAX_JOINTS, dtype=np.float64)
 
         if not self.auto_cycle:
-            if self.manual_action in ("SETTLE_THEN_ASSEMBLE", "SETTLE_THEN_DISASSEMBLE"):
+            if self.manual_action in ("SETTLE_THEN_INSTALL_ONE", "SETTLE_THEN_ASSEMBLE_ALL", "SETTLE_THEN_DISASSEMBLE"):
                 self.manual_settle_t += dt
                 s, vs, acc_s = min_jerk(self.manual_settle_t / self.SETTLE_DUR)
                 for i in range(n_jnt):
@@ -1289,9 +1315,11 @@ class TopologyShowcaseWindow(QMainWindow):
                     q_des[i] = self.manual_q_start[i] + s * dq
                     qd_des[i] = (vs / self.SETTLE_DUR) * dq
                     qdd_des[i] = (acc_s / (self.SETTLE_DUR ** 2)) * dq
-                self.phase_text = "Target Settling to Assembly-Ready Pose..."
+                self.phase_text = "Settling to Assembly-Ready Pose..."
                 if self.manual_settle_t >= self.SETTLE_DUR:
-                    if self.manual_action == "SETTLE_THEN_ASSEMBLE":
+                    if self.manual_action == "SETTLE_THEN_INSTALL_ONE":
+                        self.carrier.queue_install_next(self.docked_mods)
+                    elif self.manual_action == "SETTLE_THEN_ASSEMBLE_ALL":
                         self.carrier.queue_assemble_all(self.docked_mods)
                     else:
                         self.carrier.queue_disassemble_all(self.docked_mods)
@@ -1300,21 +1328,18 @@ class TopologyShowcaseWindow(QMainWindow):
                 self.phase_text = self.carrier.status_text if self.carrier else "Carrier Working..."
                 if self.carrier is None or not self.carrier.is_busy:
                     self.manual_action = None
-                    self.pose_idx = 0
-                    self.pose_timer = 0.0
+                    self.sine_time = 0.0
             else:
-                q_des, qd_des, qdd_des, lbl = self._eval_preset_posture_test_unlocked(dt)
+                q_des, qd_des, qdd_des, lbl = self._eval_sine_tracking_test_unlocked(dt)
                 self.phase_text = f"Manual Mode | {lbl}"
         else:
-            # Automated Assembly -> Continuous Standard Posture Dynamics Test (NO Disassembly)
             if self.auto_phase == "CARRIER_ASSEMBLE":
-                self.phase_text = f"Assembling: {self.carrier.status_text}" if self.carrier else "Carrier Assembling"
+                self.phase_text = f"1-by-1 Install: {self.carrier.status_text}" if self.carrier else "Assembling"
                 if self.carrier is not None and not self.carrier.is_busy:
-                    self.auto_phase = "POSTURE_TEST"
-                    self.pose_idx = 0
-                    self.pose_timer = 0.0
-            else:  # POSTURE_TEST (stays assembled permanently!)
-                q_des, qd_des, qdd_des, lbl = self._eval_preset_posture_test_unlocked(dt)
+                    self.auto_phase = "SINE_TRACK_TEST"
+                    self.sine_time = 0.0
+            else:
+                q_des, qd_des, qdd_des, lbl = self._eval_sine_tracking_test_unlocked(dt)
                 self.phase_text = f"Assembled | {lbl}"
 
         if self.lock_fault:
@@ -1327,10 +1352,8 @@ class TopologyShowcaseWindow(QMainWindow):
 
     def _current_flags_unlocked(self) -> int:
         f = 0
-        if len(self.docked_mods) >= 1 and self.docked_mods[0]:
+        if any(self.docked_mods):
             f |= TOPO_FLAG_DOCKED_MODULE
-        if len(self.docked_mods) >= 2 and self.docked_mods[1]:
-            f |= TOPO_FLAG_DOCKED_MODULE_2
         if self.lock_fault:
             f |= TOPO_FLAG_LOCK_FAULT_JOINT
         if self.payload_on:
@@ -1368,6 +1391,7 @@ class TopologyShowcaseWindow(QMainWindow):
 
                 grav = np.array(self.model.opt.gravity, dtype=np.float64)
                 flags = self._current_flags_unlocked()
+                inst_mask = self._current_installed_mask_unlocked()
                 self.seq_counter += 1
                 sent_scene_id = self.scene_id
 
@@ -1379,6 +1403,7 @@ class TopologyShowcaseWindow(QMainWindow):
                     sent_scene_id,
                     flags,
                     self.topology_epoch,
+                    inst_mask,
                     float(self.locked_joint_angle),
                     float(self.payload_mass if self.payload_on else 0.0),
                     *grav.tolist(),
@@ -1402,7 +1427,7 @@ class TopologyShowcaseWindow(QMainWindow):
                     for i in range(self.meta["n_jnt"]):
                         self.data.qfrc_applied[dof_ids[i]] = tau_cmd[i]
 
-                    # Online exact MuJoCo gravity residual check on target modular robot
+                    # Online exact MuJoCo virtual-work gravity residual check
                     tau_g_mj = self._compute_mj_ground_truth_gravity_unlocked()
                     active_idx = [
                         j for j in self.meta["base_jnts"]
@@ -1426,7 +1451,7 @@ class TopologyShowcaseWindow(QMainWindow):
 
                     dt_sim = float(self.model.opt.timestep)
                     for _ in range(substeps):
-                        # Refresh undocked modular joint local PD and carrier control at exact 1 kHz physics rate
+                        # Hold local PD on undocked or unmodeled modular joints
                         for m_i, grp in enumerate(self.meta["mod_jnt_groups"]):
                             if not (self.docked_mods[m_i] and self.reconfig_on):
                                 for j in grp:
@@ -1485,7 +1510,6 @@ class TopologyShowcaseWindow(QMainWindow):
         jpos = [self.data.xanchor[jid].copy() for jid in self.meta["jnt_ids"]]
         base_set = set(self.meta["base_jnts"])
         fj = self.meta["fault_j"]
-
         base_col = [0.0, 0.85, 0.98, 0.90]
 
         def mod_rgba(m_idx: int):
@@ -1513,6 +1537,8 @@ class TopologyShowcaseWindow(QMainWindow):
             add_line(jpos[u], jpos[v], 0.006, col)
 
         for gid, j_idx, m_idx in self.meta["ee_geoms"]:
+            if m_idx >= 0 and not self.docked_mods[m_idx]:
+                continue
             ee_p = self.data.geom_xpos[gid]
             col = base_col if m_idx < 0 else mod_rgba(m_idx)
             add_line(jpos[j_idx], ee_p, 0.005, col)
@@ -1530,7 +1556,7 @@ class TopologyShowcaseWindow(QMainWindow):
             ev_mk = self.pending_event_marker
             self.pending_event_marker = False
             sid = self.scene_id
-            docked_mods = list(self.docked_mods)
+            inst_mask = self._current_installed_mask_unlocked()
             lock_f = self.lock_fault
             pay_on = self.payload_on
             rec_on = self.reconfig_on
@@ -1555,7 +1581,7 @@ class TopologyShowcaseWindow(QMainWindow):
             )
             self.lbl_link.setStyleSheet("font-weight: bold; color: #b45309;")
 
-        self.topo_matrix_widget.update_state(sid, rdl["active_dof"], docked_mods, lock_f, pay_on, rec_on, rdl["M"])
+        self.topo_matrix_widget.update_state(sid, rdl["active_dof"], inst_mask, lock_f, pay_on, rec_on, rdl["M"])
         self.wave_widget.push_sample(bias_err, trk_err, rdl["t_dyn_us"], ev_mk)
 
         dyn_ok = "PASS" if (rec_on and bias_err < 0.45) else ("A/B OFF" if not rec_on else "CHECK")
@@ -1565,11 +1591,11 @@ class TopologyShowcaseWindow(QMainWindow):
 
         summary = (
             f"[1] Dynamics Consistency  : {dyn_ok:<7} | Live Residual: {bias_err:6.4f} Nm (Peak ON: {max_b_on:.4f} Nm)\n"
-            f"[2] Tracking Control      : Live |e_q|: {trk_err:6.4f} rad | Peak ON: {max_t_on:.4f} vs OFF: {max_t_off:.4f} rad\n"
+            f"[2] Sine Tracking Control : Live |e_q|: {trk_err:6.4f} rad | Peak ON: {max_t_on:.4f} vs OFF: {max_t_off:.4f} rad\n"
             f"[3] Hard-RT Compute (C++) : {rt_ok:<7} | Avg: {rdl['t_dyn_avg_us']:5.1f} us | WCET: {rdl['t_dyn_wcet_us']:5.1f} us "
             f"| Margin: {margin_pct:5.1f}%\n"
-            f"[4] Seamless Topology Swap: {swap_ok:<7} | Rebuild: {rdl['t_rebuild_us']:5.1f} us | Drops: {rdl['rt_drop_count']} "
-            f"| RT Mallocs: {rdl['rt_heap_allocs']} | Jitter Max: {rdl['t_rt_jitter_max_us']:5.1f} us"
+            f"[4] Seamless Topology Swap: {swap_ok:<7} | Mask: 0x{inst_mask:03X} | Rebuild: {rdl['t_rebuild_us']:4.1f} us "
+            f"| Drops: {rdl['rt_drop_count']} | Mallocs: {rdl['rt_heap_allocs']}"
         )
         self.lbl_conclusion.setText(summary)
 
@@ -1584,6 +1610,9 @@ class TopologyShowcaseWindow(QMainWindow):
                 "timestamp": ts,
                 "scene_id": self.scene_id,
                 "scene_name": SCENE_DISPLAY_NAMES[self.scene_id],
+                "assembly_mode": "joint_by_joint_incremental",
+                "test_mode": "c2_sinusoidal_trajectory_tracking",
+                "installed_joint_mask": f"0x{self._current_installed_mask_unlocked():03X}",
                 "transport": self.transport_client.transport,
                 "target_host": f"{self.transport_client.host}:{self.transport_client.port}",
                 "rtt_ms": round(self.transport_client.last_rtt_ms, 3),
@@ -1606,16 +1635,18 @@ class TopologyShowcaseWindow(QMainWindow):
             json.dump(report, f, indent=4)
 
         md_lines = [
-            f"# RDL Dynamic Topology Reconstruction PIL Verification Report ({ts})",
+            f"# RDL Joint-by-Joint Dynamic Topology Reconstruction PIL Report ({ts})",
             "",
             f"- **Robot Configuration**: `{report['scene_name']}`",
+            f"- **Assembly Mode**: `Single-Joint Incremental Assembly` (Final Mask: `{report['installed_joint_mask']}`)",
+            f"- **Post-Assembly Test**: `C2 Multi-Joint Sinusoidal Trajectory Tracking`",
             f"- **Transport**: `{report['transport'].upper()}` -> `{report['target_host']}` (RTT: `{report['rtt_ms']} ms`)",
             f"- **Overall Verdict**: **{report['verdict']}**",
             "",
             "| Verification Metric | Measured Value | Target / Criterion |",
             "| :--- | :--- | :--- |",
             f"| Online Gravity Dynamics Residual (Reconfig ON) | `{report['dynamics_consistency_peak_on_nm']} Nm` | `< 0.45 Nm` |",
-            f"| Peak Joint Tracking Error (Reconfig ON vs OFF) | `{report['tracking_error_peak_on_rad']} rad` vs `{report['tracking_error_peak_off_rad']} rad` | Zero-droop stability |",
+            f"| Peak Sine Tracking Error (Reconfig ON vs OFF) | `{report['tracking_error_peak_on_rad']} rad` vs `{report['tracking_error_peak_off_rad']} rad` | Zero-droop stability |",
             f"| C++ / RPi Dynamics Compute Time (Avg / WCET) | `{report['t_dyn_avg_us']} us / {report['t_dyn_wcet_us']} us` | `< 1000 us (1 kHz)` |",
             f"| Online Shadow Graph Rebuild Latency | `{report['t_rebuild_last_us']} us` | Zero RT stall |",
             f"| Hard-RT Wakeup Jitter (Max) | `{report['t_rt_jitter_max_us']} us` | Deterministic 1 kHz |",
@@ -1636,7 +1667,7 @@ class TopologyShowcaseWindow(QMainWindow):
 
 def parse_args():
     parser = argparse.ArgumentParser(
-        description="Multi-Config MuJoCo PIL Showcase for RDL Dynamic Topology Reconstruction"
+        description="Joint-by-Joint Incremental Assembly & RDL PIL Showcase"
     )
     parser.add_argument("--transport", choices=["udp", "tcp"], default="udp", help="UDP (local/LAN) or TCP (remote)")
     parser.add_argument("--host", default="127.0.0.1", help="Target IP of C++ RDL controller")

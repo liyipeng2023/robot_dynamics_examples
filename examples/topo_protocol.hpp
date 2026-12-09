@@ -12,24 +12,28 @@ static constexpr int kMaxPhysicalJoints = 10;
 
 // Selectable Robot Configuration Scenes (matches GUI dropdown index)
 enum SceneId : uint32_t {
-    SCENE_UR_SERIAL     = 0, // UR-Style 6-DOF Arm (3-DOF Base + 3-DOF Wrist Module)
-    SCENE_DUAL_BRANCH   = 1, // Dual-Branch Y-Tree (2-DOF Torso + Left 3-DOF + Right 3-DOF = 5->8 DOF)
-    SCENE_X_QUAD_BRANCH = 2, // X-Shape 4-Branch (2-DOF Hub + 4x 2-DOF Diagonal Limbs = 6->10 DOF)
+    SCENE_UR_SERIAL     = 0, // UR-Style 6-DOF Arm: 3 -> 4 -> 5 -> 6 DOF (joint-by-joint)
+    SCENE_DUAL_BRANCH   = 1, // Dual-Branch Y-Tree: 5 -> 6 -> 7 -> 8 DOF (joint-by-joint)
+    SCENE_X_QUAD_BRANCH = 2, // X-Shape 4-Branch:   6 -> 7 -> 8 -> 9 -> 10 DOF (joint-by-joint)
 };
+
+// Default base joint masks before carrier installs additional single-joint modules
+static constexpr uint32_t kBaseMaskUrSerial     = 0x007u; // bits 0..2 (3-DOF)
+static constexpr uint32_t kBaseMaskDualBranch   = 0x01Fu; // bits 0..4 (5-DOF)
+static constexpr uint32_t kBaseMaskXQuadBranch  = 0x03Fu; // bits 0..5 (6-DOF)
 
 // Topology bitmask flags sent from MuJoCo GUI to C++ RDL Controller
 enum TopologyFlags : uint32_t {
-    TOPO_FLAG_DOCKED_MODULE    = (1u << 0), // Engage dynamic docking (UR: 3->6, Dual: 5->8, X: Branch C 6->8)
+    TOPO_FLAG_DOCKED_MODULE    = (1u << 0), // Summary flag: at least 1 modular joint installed
     TOPO_FLAG_LOCK_FAULT_JOINT = (1u << 1), // Fault degradation: fuse designated elbow joint (-1 DOF)
     TOPO_FLAG_PAYLOAD_ATTACHED = (1u << 2), // Attach 5 kg payload mass to active end-effector
     TOPO_FLAG_RECONFIG_ENABLED = (1u << 3), // Enable/disable online RDL dynamic reconstruction (A/B)
     TOPO_FLAG_SPACE_0G_MODE    = (1u << 4), // Microgravity space capture mode (0g)
-    TOPO_FLAG_DOCKED_MODULE_2  = (1u << 5), // Engage 2nd dockable module (X-Shape: Branch D 8->10 DOF)
 };
 
 #pragma pack(push, 1)
 
-// PC MuJoCo GUI -> Windows / macOS / Linux C++ RDL (Fixed 472 bytes)
+// PC MuJoCo GUI -> Windows / macOS / Linux C++ RDL (Fixed 476 bytes)
 struct SimToRdlPacket {
     uint32_t magic = MAGIC_SIM_TO_RDL;
     uint64_t seq = 0;
@@ -37,6 +41,7 @@ struct SimToRdlPacket {
     uint32_t scene_id = SCENE_UR_SERIAL;
     uint32_t topology_flags = TOPO_FLAG_RECONFIG_ENABLED;
     uint32_t topology_epoch = 0;
+    uint32_t installed_joint_mask = kBaseMaskUrSerial; // Bit i = physical joint i installed
     double   locked_joint_angle = 0.0;
     double   payload_mass = 0.0;
     double   gravity[3] = {0.0, 0.0, -9.81};
@@ -47,7 +52,7 @@ struct SimToRdlPacket {
     double   qdd_des[kMaxPhysicalJoints]{};
 };
 
-// Windows / macOS / Linux C++ RDL -> PC MuJoCo GUI (Fixed 1044 bytes, fits single UDP MTU)
+// Windows / macOS / Linux C++ RDL -> PC MuJoCo GUI (Fixed 1048 bytes, fits single UDP MTU)
 struct RdlToSimPacket {
     uint32_t magic = MAGIC_RDL_TO_SIM;
     uint64_t ack_seq = 0;
@@ -55,6 +60,7 @@ struct RdlToSimPacket {
     uint32_t active_dof = 3;
     uint32_t applied_epoch = 0;
     uint32_t applied_flags = TOPO_FLAG_RECONFIG_ENABLED;
+    uint32_t applied_joint_mask = kBaseMaskUrSerial; // Active joints modeled by RDL
     uint32_t rt_drop_count = 0;
     uint32_t rt_heap_allocs = 0;
     double   tau_cmd[kMaxPhysicalJoints]{};
@@ -70,8 +76,8 @@ struct RdlToSimPacket {
 
 #pragma pack(pop)
 
-static_assert(sizeof(SimToRdlPacket) == 472,  "SimToRdlPacket must be 472 bytes");
-static_assert(sizeof(RdlToSimPacket) == 1044, "RdlToSimPacket must be 1044 bytes");
+static_assert(sizeof(SimToRdlPacket) == 476,  "SimToRdlPacket must be 476 bytes");
+static_assert(sizeof(RdlToSimPacket) == 1048, "RdlToSimPacket must be 1048 bytes");
 
 // Wait-free Triple Buffer for lock-free RT <-> Network thread exchange
 template <typename T>

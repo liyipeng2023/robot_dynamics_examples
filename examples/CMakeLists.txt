@@ -1,6 +1,6 @@
 file(GLOB EXAMPLE_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 set(RDL_EXAMPLE_EXECUTABLES "")
-
+find_package(Threads REQUIRED)
 foreach(src_file ${EXAMPLE_SOURCES})
     get_filename_component(example_name ${src_file} NAME_WE)
     add_executable(${example_name} ${src_file})

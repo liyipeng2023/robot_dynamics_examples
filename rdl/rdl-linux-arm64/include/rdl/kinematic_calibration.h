@@ -16,7 +16,7 @@ namespace RDL{
         LINK_LENGTH=3,     // link length: a
         LINK_OFFSET=4,    // link offset: d
         BETA = 5,
-        ALL=6,   // all the mdh parameters (or joint offset and screw-axies)
+        ALL=6,   // all the mdh parameters (or joint offset and screw-axes)
         DEVICE_ON_END=7, // the transformation from the device [measurement device(e.g., camera, the end-effector of another robot)/target (e.g., chessboard, the base of another robot)] frame to the end-effector frame
         DEVICE_ON_BASE=8, // the transformation from the device [target/measurement device] frame to the base frame
         // reserved for local poe
@@ -110,7 +110,7 @@ namespace RDL{
          * @param[in] lambda_           The damping factor in LM algorithm.
          * @param[in] max_iterations_   The maximum number of iterations in LM algorithm.
          * @param[in] tolerance_        The tolerance in LM algorithm.
-         * @param[in] gamma_rot_        The gain in roation update.
+         * @param[in] gamma_rot_        The gain in rotation update.
          * @param[in] gamma_trans_      The gain in translation update.
          */
         virtual void set_LM_params(double lambda_, size_t max_iterations_, double tolerance_, double gamma_rot_, double gamma_trans_)=0; 

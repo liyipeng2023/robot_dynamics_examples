@@ -64,7 +64,7 @@ namespace RDL{
          * @brief Set the LM (Levenberg-Marquardt) parameters.
          * 
          * @param[in] lambda_  The damping factor in LM algorithm.
-         * @param[in] max_iterations_ The maximun number of iterations in LM algorithm.
+         * @param[in] max_iterations_ The maximum number of iterations in LM algorithm.
          * @param[in] tolerance_ The tolerance of convergence in LM algorithm.
          * @param[in] gain_ The gain used in the update of joint position.
          */
@@ -129,21 +129,21 @@ namespace RDL{
         virtual void build_model() = 0;
 
         /**
-         * @brief Set the regularization gain in the objective functioin. The panelties on joint limits (i.e., 1/2||q-q_lower||^2 and 1/2||q-q_upper||^2) and the path in joint space (i.e., 1/2||q-q_0||^2) are taken into consideration.
+         * @brief Set the regularization gain in the objective function. The penalties on joint limits (i.e., 1/2||q-q_lower||^2 and 1/2||q-q_upper||^2) and the path in joint space (i.e., 1/2||q-q_0||^2) are taken into consideration.
          * 
-         * @param[in] gain_joint_limit_  The factor of panelty on joint limits.
-         * @param[in] gain_shortest_path_ Th factor of panelty on path in joint space.
+         * @param[in] gain_joint_limit_  The factor of penalty on joint limits.
+         * @param[in] gain_shortest_path_ Th factor of penalty on path in joint space.
          */
 		virtual void set_regularization_gain(double gain_joint_limit_, double gain_shortest_path_) = 0;
 
         /**
-         * @brief Calculate the foward kinematics.
+         * @brief Calculate the forward kinematics.
          * 
          */
         virtual void forward_kinematics() = 0;  
 
         /**
-         * @brief Perform the numerical interations of the inverse kinematics.
+         * @brief Perform the numerical iterations of the inverse kinematics.
          * 
          */
         virtual void inverse_kinematics() = 0; 

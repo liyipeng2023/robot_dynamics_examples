@@ -150,14 +150,24 @@ namespace RDL{
         virtual void cal_coriolis_matrix(const double* qd_, double* C_, size_t dof_dyn_) = 0;
 
         /**
-         * @brief Calculate the bias force, i.e, C(q,qd)*qd.
+         * @brief Calculate the Coriolis force, i.e, C(q,qd)*qd.
          * 
          * @note This function should be called after the forward_kinematics().
          * @param[in] qd_       Generalized velocity of the robot (DOF).
          * @param[out] Cqd_     Bias force (DOF).
          * @param[in] dof_dyn_  DOF of the robot.
          */
-        virtual void cal_bias_force(const double* qd_, double* Cqd_, size_t dof_dyn_) = 0;
+        virtual void cal_coriolis_effect(const double* qd_, double* Cqd_, size_t dof_dyn_) = 0;
+
+        /**
+         * @brief Calculate the Coriolis transposed force, i.e, C^T(q,qd)*qd.
+         *
+         * @note This function should be called after the forward_kinematics().
+         * @param[in] qd_       Generalized velocity of the robot (DOF).
+         * @param[out] Cqd_     Bias force (DOF).
+         * @param[in] dof_dyn_  DOF of the robot.
+         */
+        virtual void cal_coriolis_transposed_effect(const double* qd_, double* CTqd_, size_t dof_dyn_) = 0;
 
         /**
          * @brief Calculate the gravitational torque.
@@ -241,8 +251,37 @@ namespace RDL{
          */
         virtual void cal_jacobian_com(double* jac_com_, size_t rows_, size_t cols_) = 0;
 
-
+        /**
+         * @brief Calculate the momentum with respect to the total center of mass, i.e., the centroidal momentum.
+         * 
+         * @note This function should be called after forward_iterations().
+         * @param[out] m_ang_ The angular momentum w.r.t. the inertia frame (assuming that the axes fixed to COM are aligned with inertia frame).
+         * @param[out] m_lin_ The linear momentum of the COM w.r.t. the inertia frame.
+         * @param[in] dim_ The dimension must be equal to 3.
+         */
         virtual void cal_momentum(double* m_ang_, double* m_lin_, size_t dim_) = 0;
+
+        /**
+         * @brief Calculoate the Jacobian matrix of the centroidal momentum.
+         * 
+         * @note This function should be called after forward_kinematics().
+         * @param[out] jac_momentum_ The Jacobian matrix of the centroid momentum.
+         * @param[in] rows_ The row must be equal to 6.
+         * @param[in] cols_ The column must be equal to the system DOF.
+         */
+        virtual void cal_jac_momentum(double* jac_momentum_, size_t rows_, size_t cols_) = 0;
+
+        /**
+         * @brief Calculate the bias momentum with respect to the total center of mass. Here, p=A(q)\dot q, the bias momentum is equal to \dot A(q)\dot q
+         *
+         * @note This function should be called after forward_kinematics().
+         * @param[in] qd_ The generalized velocity of the system.
+         * @param[in] dim_qd_ The dimension of the generalized velocity.
+         * @param[out] bias_momentum_ The bias momentum with respect to the total center of mass.
+         * @param[in] dim_ The dimension must be equal to 6.
+         */
+        virtual void cal_bias_momentum(const double* qd_, size_t dim_qd_, double* bias_momentum_, size_t dim_) = 0;
+        
         /**
          * @brief Get the spatial force exerted on the link
          * 
@@ -336,7 +375,7 @@ namespace RDL{
          */
         virtual void update_position(const double* qd_, size_t dof_dyn_, const double* q_, double* q_out_, size_t dim_pos_, double step_) const = 0;
     };
-    //RDL_EXPORT shared_ptr<RobotDynamics> createRobotDynamics(shared_ptr<Graph> graph); // This will cause the application binary interface issue. The compiler should always be consistant with the one which generated the dynamic linking library to avoid such an issue.
+    //RDL_EXPORT shared_ptr<RobotDynamics> createRobotDynamics(shared_ptr<Graph> graph); // This will cause the application binary interface issue. The compiler should always be consistent with the one which generated the dynamic linking library to avoid such an issue.
     extern "C" {
         RDL_EXPORT RobotDynamics* createRobotDynamics(Graph* graph);
         RDL_EXPORT void  deleteRobotDynamics(RobotDynamics* ptr);

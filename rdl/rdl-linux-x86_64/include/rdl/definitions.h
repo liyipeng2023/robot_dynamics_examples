@@ -19,7 +19,7 @@ namespace RDL {
         double a;     // the distance of ith joint along the (i-1)th x-axis
         double d;     // the link offset between (i-1)th and ith along the ith z-axis (or reused to represent the beta angle associated with the parameter-singularity-free kinematic model proposed by Hayati and Mirmirani)
         double beta; // only used for Hayati's model
-        bool using_hayati; // wheather the hayati's model is employed
+        bool using_hayati; // whether the hayati's model is employed
         MDH(){
             alpha = 0;
             theta = 0;
@@ -40,7 +40,7 @@ namespace RDL {
     }; // the modified Denavit-Hartenberg parameters of a link
     
     struct DynamicParam{
-        // inerta matrix
+        // inertia matrix
         double Ixx;
         double Ixy;
         double Ixz;

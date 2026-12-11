@@ -141,8 +141,8 @@ def _nice_ceil(val: float, min_val: float = 0.5) -> float:
 
 
 def _fmt_axis_val(val: float, signed: bool = False) -> str:
-    """Formats numeric axis tick values concisely and cleanly."""
-    if abs(val) < 1e-12:
+    """Formats numeric axis tick values concisely and cleanly (supports down to 1e-18)."""
+    if abs(val) < 1e-20:
         return "0"
     av = abs(val)
     sign = "+" if (signed and val > 0) else ("-" if val < 0 else "")
@@ -154,7 +154,11 @@ def _fmt_axis_val(val: float, signed: bool = False) -> str:
         return f"{sign}{av:.0f}" if abs(av - round(av)) < 1e-6 else f"{sign}{av:.1f}"
     if av >= 0.01:
         return f"{sign}{av:.2f}".rstrip("0").rstrip(".")
-    return f"{sign}{av:.1e}"
+    exp = math.floor(math.log10(av))
+    mant = av / (10.0 ** exp)
+    if abs(mant - round(mant)) < 1e-6:
+        return f"{sign}{int(round(mant))}e{exp}"
+    return f"{sign}{mant:.1f}e{exp}"
 
 
 def _stats_summary(samples: deque) -> Tuple[float, float, float, float]:
@@ -704,7 +708,7 @@ class TopologyAndMatrixWidget(QWidget):
         vmax = max(0.05, float(np.max(np.abs(sub_M))))
 
         font_pt = max(6, min(14, int(round(cell * 0.32))))
-        font_pt = 8 #min(font_pt, 12)  # Cap font size to avoid overflow in small cells
+        font_pt = 6 #min(font_pt, 12)  # Cap font size to avoid overflow in small cells
         p.setFont(QFont("Monospace", font_pt, QFont.Bold if cell >= 26 else QFont.Normal))
 
         for r in range(n):
@@ -1026,8 +1030,7 @@ class VerificationWaveformWidget(QWidget):
         curves: List[Tuple[deque, QColor, str, float]],
         y_unit: str,
         left_scale_max: float,
-        right_scale_max: Optional[float] = None,
-        right_y_unit: str = "",
+        log_exp_bounds: Optional[Tuple[int, int]] = None,
     ):
         p.save()
         p.fillRect(rect, QColor(255, 255, 255))
@@ -1048,8 +1051,8 @@ class VerificationWaveformWidget(QWidget):
             p.setPen(col)
             p.drawText(int(rx), int(rect.top() + 14), lbl)
 
-        left_m = 62.0
-        right_m = 56.0
+        left_m = 64.0
+        right_m = 44.0
         top_m = 25.0
         bot_m = 19.0
         plot = QRectF(rect.left() + left_m, rect.top() + top_m,
@@ -1058,7 +1061,21 @@ class VerificationWaveformWidget(QWidget):
             p.restore()
             return
 
-        if plot.height() >= 76.0 and right_scale_max is None:
+        if log_exp_bounds is not None:
+            exp_min, exp_max = log_exp_bounds
+            span = max(2, exp_max - exp_min)
+            if plot.height() >= 76.0 and span == 4:
+                y_ticks = [
+                    (k / 4.0, f"1e{exp_min + k}") for k in range(5)
+                ]
+            else:
+                exp_mid = (exp_min + exp_max) // 2
+                y_ticks = [
+                    (0.0, f"1e{exp_min}"),
+                    (0.5, f"1e{exp_mid}"),
+                    (1.0, f"1e{exp_max}"),
+                ]
+        elif plot.height() >= 76.0:
             y_ticks = [
                 (0.0,  "0"),
                 (0.25, _fmt_axis_val(0.25 * left_scale_max)),
@@ -1072,21 +1089,12 @@ class VerificationWaveformWidget(QWidget):
                 (0.5, _fmt_axis_val(0.5 * left_scale_max)),
                 (1.0, _fmt_axis_val(left_scale_max)),
             ]
-        right_ticks = None
-        if right_scale_max is not None:
-            right_ticks = [
-                (0.0, "0"),
-                (0.5, _fmt_axis_val(0.5 * right_scale_max)),
-                (1.0, _fmt_axis_val(right_scale_max)),
-            ]
 
         self._draw_axes_and_grid(
             p, rect, plot,
             y_ticks=y_ticks,
             y_unit=y_unit,
             x_unit="t(s)",
-            right_y_ticks=right_ticks,
-            right_y_unit=right_y_unit,
         )
 
         n = len(curves[0][0])
@@ -1095,16 +1103,33 @@ class VerificationWaveformWidget(QWidget):
         # Strictly stroke-only paths (Qt.NoBrush -> zero enclosed-area shading!)
         p.setBrush(Qt.NoBrush)
         for data, col, _, scale_max in curves:
-            s_max = max(1e-6, scale_max)
             path = QPainterPath()
-            for i, val in enumerate(data):
-                x = plot.left() + (i / float(n - 1)) * plot.width()
-                clamped = max(0.0, min(s_max, float(val)))
-                y = plot.bottom() - (clamped / s_max) * plot.height()
-                if i == 0:
-                    path.moveTo(x, y)
-                else:
-                    path.lineTo(x, y)
+            if log_exp_bounds is not None:
+                exp_min, exp_max = log_exp_bounds
+                denom = float(max(1, exp_max - exp_min))
+                for i, val in enumerate(data):
+                    x = plot.left() + (i / float(n - 1)) * plot.width()
+                    fv = float(val)
+                    if fv <= 0.0:
+                        frac = 0.0
+                    else:
+                        lv = math.log10(fv)
+                        frac = max(0.0, min(1.0, (lv - exp_min) / denom))
+                    y = plot.bottom() - frac * plot.height()
+                    if i == 0:
+                        path.moveTo(x, y)
+                    else:
+                        path.lineTo(x, y)
+            else:
+                s_max = max(1e-18, scale_max)
+                for i, val in enumerate(data):
+                    x = plot.left() + (i / float(n - 1)) * plot.width()
+                    clamped = max(0.0, min(s_max, float(val)))
+                    y = plot.bottom() - (clamped / s_max) * plot.height()
+                    if i == 0:
+                        path.moveTo(x, y)
+                    else:
+                        path.lineTo(x, y)
             p.setPen(QPen(col, 1.8))
             p.drawPath(path)
         p.restore()
@@ -1127,7 +1152,7 @@ class VerificationWaveformWidget(QWidget):
         p.setFont(QFont("Sans", 9, QFont.Bold))
         p.setPen(QColor(15, 23, 42))
         p.drawText(int(rect.left() + 8), int(rect.top() + 14),
-                   f"Local MuJoCo Joint Torques (Nm)  [+/-{y_lim:.0f} Nm | Flex:{self.cur_flex_deg:.2f}deg]")
+                   f"Joint Torques from RDL (Nm) | Flex:{self.cur_flex_deg:.2f}deg]")
 
         legend_y = int(rect.top() + 26)
         p.setFont(QFont("Monospace", 7, QFont.Bold))
@@ -1145,8 +1170,8 @@ class VerificationWaveformWidget(QWidget):
             p.drawText(int(lx), legend_y, entry)
             lx += step_x
 
-        left_m = 62.0
-        right_m = 56.0
+        left_m = 64.0
+        right_m = 44.0
         top_m = 36.0
         bot_m = 19.0
         plot = QRectF(rect.left() + left_m, rect.top() + top_m,
@@ -1218,22 +1243,49 @@ class VerificationWaveformWidget(QWidget):
         h_mid = int((h - 2 * gap) * 0.40)
         h_bot = h - 2 * gap - h_top - h_mid
 
-        # Panel 1: RNEA / CRBA / ABA Error Curves (color legend only, no error text values)
-        s_left_err = _nice_ceil(max(max(self.err_rnea_hist), max(self.err_aba_hist)) * 1.18 + 0.02, min_val=0.5)
-        s_crba = _nice_ceil(max(self.err_crba_hist) * 1.18 + 0.005, min_val=0.05)
+        # Panel 1: RNEA / CRBA / ABA Error Curves (single left Y-axis, no right Y-axis)
+        # - Rigid / ultra-small error regime (0 < peak < 1e-4): adaptive Log10 axis reveals 1e-17..1e-13 waves clearly.
+        # - Compliant / Reconfig-OFF regime (peak >= 1e-4): standard linear auto-scaled axis.
+        peak_err = max(max(self.err_rnea_hist), max(self.err_crba_hist), max(self.err_aba_hist))
+        if 0.0 < peak_err < 1e-4:
+            exp_max = int(math.ceil(math.log10(peak_err * 1.5)))
+            min_pos = peak_err
+            for dq in (self.err_rnea_hist, self.err_crba_hist, self.err_aba_hist):
+                for v in dq:
+                    if 1e-20 < v < min_pos:
+                        min_pos = v
+            raw_min = max(-18, int(math.floor(math.log10(min_pos * 0.5))))
+            span = max(2, min(6, exp_max - raw_min))
+            if span % 2 != 0:
+                span += 1
+            exp_min = exp_max - span
+            if exp_min < -18:
+                exp_min = -18
+                if (exp_max - exp_min) % 2 != 0:
+                    exp_max += 1
+            err_log_bounds = (exp_min, exp_max)
+            s_err_max = 10.0 ** exp_max
+            err_title = "RDL vs MJ Errors (Log)"
+            err_y_unit = "Err(log)"
+        else:
+            err_log_bounds = None
+            s_err_max = _nice_ceil(peak_err * 1.18, min_val=0.5) if peak_err > 0.0 else 1.0
+            if 0.0 < peak_err < 0.5:
+                s_err_max = _nice_ceil(peak_err * 1.18, min_val=1e-4)
+            err_title = "RDL vs MJ Errors"
+            err_y_unit = "Err"
 
         self._draw_multi_positive_panel(
             p, QRectF(2, 2, w - 4, h_top - 2),
-            "RDL vs MJ Errors",
+            err_title,
             [
-                (self.err_rnea_hist, QColor(220, 38, 38),   "RNEA", s_left_err),
-                (self.err_crba_hist, QColor(147, 51, 234),  "CRBA", s_crba),
-                (self.err_aba_hist,  QColor(37, 99, 235),   "ABA",  s_left_err),
+                (self.err_rnea_hist, QColor(220, 38, 38),   "RNEA", s_err_max),
+                (self.err_crba_hist, QColor(147, 51, 234),  "CRBA", s_err_max),
+                (self.err_aba_hist,  QColor(37, 99, 235),   "ABA",  s_err_max),
             ],
-            y_unit="Err",
-            left_scale_max=s_left_err,
-            right_scale_max=s_crba,
-            right_y_unit="dM",
+            y_unit=err_y_unit,
+            left_scale_max=s_err_max,
+            log_exp_bounds=err_log_bounds,
         )
 
         # Panel 2: Local MuJoCo Joint Torques
@@ -1848,6 +1900,7 @@ class TopologyShowcaseWindow(QMainWindow):
             self.bench_count = 0
             self.latest_rdl["applied_scene_id"] = self.scene_id
             self.latest_rdl["active_dof"] = 0
+            self.latest_rdl["tau_rnea"] = np.zeros(MAX_NV, dtype=np.float64)
             self.latest_rdl["M"] = np.zeros((MAX_NV, MAX_NV), dtype=np.float64)
 
     def load_scene(self, scene_id: int):
@@ -3075,12 +3128,13 @@ class TopologyShowcaseWindow(QMainWindow):
         disp_dof = int(rdl["active_dof"]) if alive else len(active_vs)
         self.topo_matrix_widget.update_state(sid, disp_dof, inst_mask, applied_mask, lock_f, pay_on, rec_on, rdl["M"])
 
+        tau_rdl = rdl["tau_rnea"] if (alive and rdl.get("applied_scene_id") == sid) else np.zeros(MAX_NV, dtype=np.float64)
         self.wave_widget.push_sample(
             e_rnea, e_crba, e_aba,
             rdl["t_rnea_us"] if alive else 0.0,
             rdl["t_crba_us"] if alive else 0.0,
             rdl["t_aba_us"]  if alive else 0.0,
-            flex_deg, tau_mj, active_vs, ev_mk,
+            flex_deg, tau_rdl, active_vs, ev_mk,
             sim_time=sim_t,
         )
 
@@ -3088,7 +3142,8 @@ class TopologyShowcaseWindow(QMainWindow):
         margin_pct = max(0.0, 100.0 * (1.0 - tot_wcet / 1000.0))
 
         summary = (
-            f"[1] Stages ({fp:<9}) : {n_passed}/{n_mods} PASS | Mask: 0x{inst_mask:03X} | Flex: {flex_deg:.2f}deg (Peak:{max_flx:.2f}deg)\n"
+            #f"[1] Stages ({fp:<9}) : {n_passed}/{n_mods} PASS | Mask: 0x{inst_mask:03X} | Flex: {flex_deg:.2f}deg (Peak:{max_flx:.2f}deg)\n"
+            f"[1] Stages  : {n_passed}/{n_mods} PASS | Mask: 0x{inst_mask:03X} | Flex: {flex_deg:.2f}deg (Peak:{max_flx:.2f}deg)\n"
             f"[2] RDL Time Avg/P99  : RNEA {_fmt_us(r_avg)}/{_fmt_us(r_p99)} | CRBA {_fmt_us(c_avg)}/{_fmt_us(c_p99)} | ABA {_fmt_us(a_avg)}/{_fmt_us(a_p99)} us\n"
             f"[3] C++ RT & Rebuild  : Total {rdl['t_total_us']:4.1f}us (1kHz Margin:{margin_pct:.1f}%) | "
             f"Rebuild:{rdl['t_rebuild_us']:4.1f}us | Alloc:{rdl['rt_heap_allocs']} | Drop:{rdl['rt_drop_count']}"
@@ -3207,9 +3262,9 @@ def parse_args():
     parser.add_argument("--transport", choices=["udp", "tcp"], default="tcp", help="UDP (local/LAN) or TCP (remote)")
     parser.add_argument("--host", default="192.168.1.1", help="Target IP of Remote C++ RDL server")
     parser.add_argument("--port", type=int, default=5601, help="Target UDP/TCP port")
-    parser.add_argument("--scene", type=int, choices=[0, 1, 2], default=2,
+    parser.add_argument("--scene", type=int, choices=[0, 1, 2], default=1,
                         help="Initial scene: 0=UR-6DOF, 1=Dual-Branch, 2=X-Shape (Spherical Base)")
-    parser.add_argument("--flex", choices=["realistic", "soft", "stiff", "rigid"], default="realistic",
+    parser.add_argument("--flex", choices=["realistic", "soft", "stiff", "rigid"], default="rigid",
                         help="Initial MuJoCo mechanical compliance preset (default: realistic)")
     return parser.parse_args()
 

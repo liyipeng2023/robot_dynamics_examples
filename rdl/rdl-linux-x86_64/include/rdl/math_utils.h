@@ -5,7 +5,7 @@
 
 namespace RDL{
     /**
-     * @brief Calculate the transfomation matrix from modified Denavit-Hartenberg (in accordance with Craig's notation and with Hayati's model) parameters.
+     * @brief Calculate the transformation matrix from modified Denavit-Hartenberg (in accordance with Craig's notation and with Hayati's model) parameters.
      * 
      * @param[in] mdh           Modified Denavit-Hartenberg parameters.
      * @param[in] joint_type    Joint type (only support for revolute and prismatic).

@@ -67,7 +67,7 @@ your_project/
 * **Build System**: CMake 3.10 or higher (CMake 3.21+ recommended)
 * **Dependencies**: 
   * **Eigen3** (Linear algebra library required by examples, but it is optional for the use of RDL)
-  * Pre-compiled **RDL** binaries matching your target platform (`rdl-linux-x86_64`, `rdl-linux-arm64`, or `rdl-windows-x86_64`, `rdl-windows-arm64`)
+  * Pre-compiled **RDL** binaries matching your target platform (`rdl-linux-x86_64`, `rdl-windows-x86_64`, `rdl-windows-arm64`)
   * **Python 3.x** with `matplotlib`, `pandas`, `numpy`, and `tkinter` (optional, for running `plot_data_GUI.py`)
 
 ---
@@ -145,13 +145,13 @@ endif()
 3. Create a build directory and run CMake:
    ```bash
    mkdir build && cd build
-   cmake ..
+   cmake .. -DCAMEK_BUILD_TYPE=Release
    make
    ```
    Buld the project with support for create dynamics from files (urdfdom and tinyxml2 are required):
    ```bash
    mkdir build && cd build
-   cmake -DWITH_EXAMPLES_MODEL=ON ..
+   cmake -DCAMEK_BUILD_TYPE=Release -DWITH_EXAMPLES_MODEL=ON ..
    make
    ```
 4. Executables will be compiled into the build directory, with Windows DLLs automatically copied alongside them.

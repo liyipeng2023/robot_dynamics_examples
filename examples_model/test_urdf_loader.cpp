@@ -18,11 +18,15 @@ using namespace RDL;
 using namespace Eigen;
 
 int main(int argc, char** argv) {
-    std::string urdf_path = "ur10.urdf";
+    std::string urdf_path = (argc > 1) ? argv[1] : "ur10e.urdf";
     std::shared_ptr<RDL::Graph> graph;
 	std::map<std::string, int> joint_map;
     //auto ur10_dyn = RDL::Utils::load_RobotDynamics_from_URDF(urdf_path, joint_map);
 	auto ur10_dyn = Utils::load_RobotDynamics(urdf_path,joint_map,Utils::RobotFileType::URDF,false);
+    if (!ur10_dyn) {
+        cerr << "[Error] Failed to load URDF from " << urdf_path << endl;
+        return -1;
+    }
     Eigen::VectorXd q(6), qd(6), qdd(6);
 	q << 0, -M_PI / 4, 0, -M_PI / 2, 0, M_PI / 3;
 	qd << 0.27, -0.5, -0.2, 0.7, -1.3, 0.2;

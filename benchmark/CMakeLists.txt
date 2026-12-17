@@ -92,7 +92,7 @@ elseif(UNIX)
     if(APPLE)
         set(CMAKE_INSTALL_RPATH "@loader_path/../lib")
     else()
-        set(CMAKE_INSTALL_RPATH "${CMAKE_CURRENT_SOURCE_DIR}/../rdl/lib")
+        set(CMAKE_INSTALL_RPATH "${CMAKE_CURRENT_SOURCE_DIR}/../rdl/${RDL_PLATFORM_FOLDER}/lib")
     endif()
 
     foreach(test_target ${RDL_BENCHMARK_EXECUTABLES})

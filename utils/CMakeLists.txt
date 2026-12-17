@@ -23,7 +23,7 @@ if(BUILD_EXAMPLES_MODEL OR BUILD_BENCHMARK OR BUILD_MUJOCO_SIM)
         )
 
         target_include_directories(rdl_model_loader PUBLIC
-                $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/utils>
+                $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
         )
     endif()
 endif()

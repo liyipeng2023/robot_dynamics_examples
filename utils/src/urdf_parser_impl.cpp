@@ -93,42 +93,67 @@ static Matrix6d linkSpatialInertia(const urdf::LinkSharedPtr& link) {
 
 // Rigid cluster lumping: accumulate spatial inertia of the link and all of its
 // fixed-joint-connected descendants, expressed in the frame of the starting link.
+static void accumulateRigidClusterImpl(
+    const urdf::LinkSharedPtr& link,
+    const Eigen::Matrix4d& accum_transform,
+    const std::shared_ptr<urdf::ModelInterface>& model,
+    Matrix6d& cluster_inertia,
+    std::unordered_set<std::string>& cluster_visited)
+{
+    if (!link) return;
+    if (!cluster_visited.insert(link->name).second) return;
+
+    cluster_inertia += transformSpatialInertiaToParent(linkSpatialInertia(link), accum_transform);
+
+    for (const auto& joint : link->child_joints) {
+        if (!joint) continue;
+        if (joint->type == urdf::Joint::FIXED) {
+            auto child_link = std::const_pointer_cast<urdf::Link>(model->getLink(joint->child_link_name));
+            if (child_link) {
+                Eigen::Matrix4d child_transform = accum_transform * urdfPoseToMatrix(joint->parent_to_joint_origin_transform);
+                accumulateRigidClusterImpl(child_link, child_transform, model, cluster_inertia, cluster_visited);
+            }
+        }
+    }
+}
+
 static void accumulateRigidCluster(
     const urdf::LinkSharedPtr& link,
     const Eigen::Matrix4d& accum_transform,
     const std::shared_ptr<urdf::ModelInterface>& model,
     Matrix6d& cluster_inertia)
 {
-    if (!link) return;
-
-    cluster_inertia += transformSpatialInertiaToParent(linkSpatialInertia(link), accum_transform);
-
-    for (const auto& joint : link->child_joints) {
-        if (joint->type == urdf::Joint::FIXED) {
-            auto child_link = std::const_pointer_cast<urdf::Link>(model->getLink(joint->child_link_name));
-            if (child_link) {
-                Eigen::Matrix4d child_transform = accum_transform * urdfPoseToMatrix(joint->parent_to_joint_origin_transform);
-                accumulateRigidCluster(child_link, child_transform, model, cluster_inertia);
-            }
-        }
-    }
+    std::unordered_set<std::string> cluster_visited;
+    accumulateRigidClusterImpl(link, accum_transform, model, cluster_inertia, cluster_visited);
 }
 
 static bool isActiveJoint(const urdf::JointSharedPtr& joint) {
+    if (!joint) return false;
     return joint->type == urdf::Joint::REVOLUTE ||
            joint->type == urdf::Joint::CONTINUOUS ||
            joint->type == urdf::Joint::PRISMATIC;
 }
 
-// Check if a link subtree contains any active moving joints
-static bool hasActiveJoints(const urdf::LinkSharedPtr& link, const std::shared_ptr<urdf::ModelInterface>& model) {
+// Check if a link subtree contains any active moving joints (cycle-safe)
+static bool hasActiveJointsImpl(
+    const urdf::LinkSharedPtr& link,
+    const std::shared_ptr<urdf::ModelInterface>& model,
+    std::unordered_set<std::string>& check_visited)
+{
     if (!link) return false;
+    if (!check_visited.insert(link->name).second) return false;
     for (const auto& joint : link->child_joints) {
+        if (!joint) continue;
         if (isActiveJoint(joint)) return true;
         auto child_link = std::const_pointer_cast<urdf::Link>(model->getLink(joint->child_link_name));
-        if (child_link && hasActiveJoints(child_link, model)) return true;
+        if (child_link && hasActiveJointsImpl(child_link, model, check_visited)) return true;
     }
     return false;
+}
+
+static bool hasActiveJoints(const urdf::LinkSharedPtr& link, const std::shared_ptr<urdf::ModelInterface>& model) {
+    std::unordered_set<std::string> check_visited;
+    return hasActiveJointsImpl(link, model, check_visited);
 }
 
 // Parse topology via DFS; fixed joints are collapsed and their transforms accumulated
@@ -144,6 +169,7 @@ static bool hasActiveJoints(const urdf::LinkSharedPtr& link, const std::shared_p
     if (!current_link) return;
 
     for (const auto& joint : current_link->child_joints) {
+        if (!joint) continue;
         auto child_link = std::const_pointer_cast<urdf::Link>(model->getLink(joint->child_link_name));
         if (!child_link) continue;
 
@@ -226,6 +252,7 @@ static void parseTopologyAndLumpFixedJointsDFS(
     //std::cout << "current name: " << current_link->name << std::endl;
 
     for (const auto& joint : current_link->child_joints) {
+        if (!joint) continue;
         auto child_link = std::const_pointer_cast<urdf::Link>(model->getLink(joint->child_link_name));
         if (!child_link) continue;
 

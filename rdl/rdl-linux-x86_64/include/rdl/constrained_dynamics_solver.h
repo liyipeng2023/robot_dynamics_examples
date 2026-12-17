@@ -81,6 +81,63 @@ namespace RDL {
         virtual void get_constraint_err(double* constraint_, double* constraint_derivative_, double* constraint_dderivative_, size_t dof_c_) = 0;
 
         virtual void get_lambda(double* lambda_, size_t dof_c_) = 0;
+
+        /**
+         * @brief Set the contact/impulsive solver configuration.
+         *
+         * @param[in] config_ Configuration parameters for ADMM/PGS contact and impulsive solving.
+         */
+        virtual void set_contact_solver_config(const ContactSolverConfig& config_) = 0;
+
+        /**
+         * @brief Reset cached warm-start primal/dual variables.
+         */
+        virtual void reset_warm_start() = 0;
+
+        /**
+         * @brief Solve impulsive (impact) dynamics. Computes bilateral + unilateral contact impulses
+         *        and updates post-impact generalized velocities qd^+ in place in robot_datas_.
+         *
+         * @param[in] robot_dyns_  The robot dynamics associated with the constraints.
+         * @param[in] robot_datas_ The robot data associated with the robot dynamics (qd is updated to qd^+).
+         * @param[in] num_robots_  The number of robots.
+         */
+        virtual void solve_impulsive(RobotDynamics** robot_dyns_, RobotData** robot_datas_, size_t num_robots_) = 0;
+
+        /**
+         * @brief Solve velocity-impulse time-stepping contact dynamics (Moreau-Jean / Stewart-Trinkle).
+         *        Jointly resolves closed-loop, sustained contact, friction, and impact over time step dt_.
+         *
+         * @param[in] robot_dyns_  The robot dynamics associated with the constraints.
+         * @param[in] robot_datas_ The robot data (qdd stores equivalent acceleration; qd is updated if update_qd_ is true).
+         * @param[in] num_robots_  The number of robots.
+         * @param[in] dt_          Time step size (> 0).
+         * @param[in] update_qd_   If true, updates robot_datas_[i]->qd to post-step velocity qd^{k+1}.
+         */
+        virtual void solve_velocity_step(RobotDynamics** robot_dyns_, RobotData** robot_datas_, size_t num_robots_, double dt_, bool update_qd_ = true) = 0;
+
+        /**
+         * @brief Get convergence diagnostics from the most recent contact/impulsive solve.
+         *
+         * @param[out] stats_ Solver statistics.
+         */
+        virtual void get_solver_stats(ContactSolverStats& stats_) const = 0;
+
+        /**
+         * @brief Export the operational-space inverse inertia matrix (Delassus matrix
+         *        A = J_c * M^{-1} * J_c^T) assembled during the most recent solve, and/or its
+         *        damped inverse Lambda_c = (A + damping * I)^{-1}.
+         *
+         * @note Must be called after solve(), solve_impulsive(), solve_velocity_step(), or
+         *       project_constraint(). Symmetrizes the lower triangle automatically so both output
+         *       matrices are complete symmetric dim_c_ x dim_c_ column-major matrices.
+         * @param[out] A_inv_osim_ Optional dim_c_ x dim_c_ Delassus matrix Lambda_c^{-1} (column-major); nullptr to skip.
+         * @param[out] Lambda_c_   Optional dim_c_ x dim_c_ operational-space inertia matrix (column-major); nullptr to skip.
+         * @param[in]  dim_c_      Dimension of active constraints to export (must be <= active dim_constraint).
+         * @param[in]  damping_    Non-negative diagonal damping added before inverting A for Lambda_c_.
+         */
+        virtual void get_operational_space_inertia(
+            double* A_inv_osim_, double* Lambda_c_, size_t dim_c_, double damping_ = 0.0) = 0;
     };
 
     // method for manage the virtual class

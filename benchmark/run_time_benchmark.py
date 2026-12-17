@@ -8,7 +8,7 @@ script_dir = Path(__file__).resolve().parent
 models_base_dir = script_dir.parent / "models"
 
 test_cases = [
-    {"model": models_base_dir / "ur10.urdf", "floating": 0},
+    {"model": models_base_dir / "ur10e.urdf", "floating": 0},
     {"model": models_base_dir / "franka-fr3.urdf", "floating": 0},
     {"model": models_base_dir / "unitree-go2.urdf", "floating": 1},
     {"model": models_base_dir / "spot.urdf", "floating": 1},

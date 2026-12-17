@@ -10,7 +10,10 @@
 namespace RDL {
     namespace Utils {
 
-        using Matrix6d = Eigen::Matrix<double, 6, 6>;
+        // Use DontAlign in cross-TU public IR types so struct layout / alignment stays
+        // identical even when callers compile with different SIMD flags (e.g. -march=native).
+        using Matrix4dUnaligned = Eigen::Matrix<double, 4, 4, Eigen::DontAlign>;
+        using Matrix6d = Eigen::Matrix<double, 6, 6, Eigen::DontAlign>;
 
         // 关节类型抽象
         enum class IRJointType {
@@ -28,9 +31,9 @@ namespace RDL {
             IRJointType joint_type = IRJointType::FIXED;
 
             int parent_id = -1;
-            Eigen::Matrix4d transform = Eigen::Matrix4d::Identity(); // 相对父节点的固定位姿 T_fixed
-            Matrix6d accumulated_spatial_inertia = Matrix6d::Zero();  // 复合空间惯量矩阵
-            Eigen::Matrix3d R_align = Eigen::Matrix3d::Identity();   // 轴线对齐旋转矩阵
+            Matrix4dUnaligned transform = Matrix4dUnaligned::Identity(); // 相对父节点的固定位姿 T_fixed
+            Matrix6d accumulated_spatial_inertia = Matrix6d::Zero();      // 复合空间惯量矩阵
+            Eigen::Matrix3d R_align = Eigen::Matrix3d::Identity();        // 轴线对齐旋转矩阵
         };
 
         // 抽象解析器接口

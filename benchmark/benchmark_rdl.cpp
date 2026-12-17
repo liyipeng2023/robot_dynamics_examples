@@ -37,7 +37,6 @@ int main(int argc, char** argv) {
         std::cerr << "Error loading model into RDL: " << model_file << std::endl;
         return -1;
     }
-
     const int dof_dyn = rdl_dyn->DOF();
     const int dof_q = rdl_dyn->dim_position();
     std::cout << "[RDL Benchmark] Loaded Successfully. DOF (nv): " << dof_dyn << ", Position DOFs (nq): " << dof_q << "\n";
@@ -101,7 +100,7 @@ int main(int argc, char** argv) {
 
         auto start = std::chrono::high_resolution_clock::now();
         rdl_dyn->forward_kinematics(q.data(), q.size());
-        rdl_dyn->forward_dynamics_crba(M.data(), dof_dyn);
+        rdl_dyn->forward_dynamics_crba_lower_blocks(M.data(), dof_dyn);
         auto end = std::chrono::high_resolution_clock::now();
 
         crba_samples.push_back(std::chrono::duration<double, std::micro>(end - start).count());

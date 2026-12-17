@@ -138,6 +138,52 @@ namespace RDL{
          * @param[in] dof_dyn_  DOF of the robot.
          */
         virtual void forward_dynamics_crba(double* M_, size_t dof_dyn_) = 0;
+
+        /**
+         * @brief Compute only the lower-triangular nonzero subtree blocks of the inertia matrix M(q)
+         *        into an n x n column-major buffer, skipping full-matrix zeroing and upper-triangle copy.
+         *        Intended for tree-sparse factorization (e.g. Featherstone LTDL) that reads only ancestor entries.
+         *
+         * @note This function should be called after the forward_kinematics().
+         * @param[out] M_lower_ Output buffer of size dof_dyn_ x dof_dyn_ (column-major).
+         * @param[in] dof_dyn_  DOF of the robot.
+         */
+        virtual void forward_dynamics_crba_lower_blocks(double* M_lower_, size_t dof_dyn_) {
+            forward_dynamics_crba(M_lower_, dof_dyn_);
+        }
+
+        /**
+         * @brief Query the DOF-level elimination tree parent indices (length = DOF()).
+         *        parent_dof_[k] is the parent DOF index (< k), or -1 for root DOFs.
+         *
+         * @param[out] parent_dof_ Output array of length dof_dyn_.
+         * @param[in] dof_dyn_     DOF of the robot.
+         */
+        virtual void get_dof_parents(int* parent_dof_, size_t dof_dyn_) const {
+            if (!parent_dof_) return;
+            for (size_t k = 0; k < dof_dyn_; ++k) {
+                parent_dof_[k] = static_cast<int>(k) - 1;
+            }
+        }
+
+        /**
+         * @brief Query coalesced contiguous ancestor DOF column ranges [starts_[r], starts_[r] + counts_[r])
+         *        that affect the kinematics of frame index_.
+         *
+         * @param[in] index_       Frame / body index.
+         * @param[out] starts_     Output array of range start column indices.
+         * @param[out] counts_     Output array of range column counts.
+         * @param[in] max_ranges_  Capacity of starts_ and counts_.
+         * @return Number of ranges written.
+         */
+        virtual size_t get_frame_ancestor_dof_ranges(
+            size_t index_, size_t* starts_, size_t* counts_, size_t max_ranges_) const {
+            (void)index_;
+            if (max_ranges_ == 0 || !starts_ || !counts_) return 0;
+            starts_[0] = 0;
+            counts_[0] = DOF();
+            return 1;
+        }
         
         /**
          * @brief Calculate the Coriolis and centrifugal matrix.
@@ -213,6 +259,16 @@ namespace RDL{
         virtual void cal_jacobian(size_t index_, double* jac_, size_t rows_, size_t cols_,ReferenceFrame reference_) const = 0;
 
         /**
+         * @brief Populate only the nonzero ancestor columns of the 6 x dof_dyn frame Jacobian
+         *        (skipping full-matrix zeroing). Intended for callers that iterate strictly over
+         *        the ranges returned by get_frame_ancestor_dof_ranges().
+         */
+        virtual void cal_jacobian_nonzero_only(
+            size_t index_, double* jac_, size_t rows_, size_t cols_, ReferenceFrame reference_) const {
+            cal_jacobian(index_, jac_, rows_, cols_, reference_);
+        }
+
+        /**
          * @brief Calculate all the bias accelerations, i.e., Jd*qd.
          * 
          * @note This function should be called after the forward_kinematics().
@@ -281,6 +337,92 @@ namespace RDL{
          * @param[in] dim_ The dimension must be equal to 6.
          */
         virtual void cal_bias_momentum(const double* qd_, size_t dim_qd_, double* bias_momentum_, size_t dim_) = 0;
+
+        /**
+         * @brief Calculate the unconstrained operational-space inverse inertia matrix
+         *        Lambda^{-1} = J_task * M^{-1} * J_task^T and/or the operational-space inertia matrix
+         *        Lambda = (Lambda^{-1} + damping * I)^{-1} for an arbitrary task Jacobian.
+         *
+         * @note Must be called after forward_kinematics(). The joint-space mass matrix M(q) and its
+         *       factorization (dense LLT for small/serial trees, Featherstone TreeSparseLTDL for
+         *       large branched trees) are lazily computed once per forward_kinematics() call and reused
+         *       across subsequent operational-space queries at the same configuration.
+         * @param[in]  J_task_      Task Jacobian matrix (dim_task_ x dof_dyn_, column-major).
+         * @param[in]  dim_task_    Number of task rows m_t.
+         * @param[in]  dof_dyn_     Dynamic DOF of the robot (must equal DOF()).
+         * @param[out] Lambda_inv_  Optional m_t x m_t inverse operational-space inertia (column-major); pass nullptr to skip.
+         * @param[out] Lambda_      Optional m_t x m_t operational-space inertia (column-major); pass nullptr to skip.
+         * @param[out] J_bar_       Optional dof_dyn_ x m_t dynamically consistent generalized inverse
+         *                          M^{-1} * J_task^T * Lambda (column-major); pass nullptr to skip.
+         * @param[in]  damping_     Non-negative diagonal damping for damped inversion near singularities.
+         */
+        virtual void cal_operational_space_inertia(
+            const double* J_task_, size_t dim_task_, size_t dof_dyn_,
+            double* Lambda_inv_, double* Lambda_,
+            double* J_bar_ = nullptr, double damping_ = 0.0) = 0;
+
+        /**
+         * @brief Calculate the 6x6 unconstrained operational-space inertia matrix of a body-fixed frame
+         *        using ancestor-column sparse Jacobian evaluation.
+         *
+         * @note Must be called after forward_kinematics(). Reuses the cached M(q) factorization.
+         * @param[in]  index_       Link/frame index.
+         * @param[in]  reference_   Reference frame for the frame Jacobian (BODY / WORLD / BODY_WORLD).
+         * @param[out] Lambda_inv_  Optional 6x6 inverse operational-space inertia (column-major); pass nullptr to skip.
+         * @param[out] Lambda_      Optional 6x6 operational-space inertia (column-major); pass nullptr to skip.
+         * @param[in]  damping_     Non-negative diagonal damping for damped inversion near singularities.
+         */
+        virtual void cal_frame_operational_space_inertia(
+            size_t index_, ReferenceFrame reference_,
+            double* Lambda_inv_, double* Lambda_, double damping_ = 0.0) = 0;
+
+        /**
+         * @brief Compute and cache the contact/constraint-space inertia matrix
+         *        Lambda_c = (J_c * M^{-1} * J_c^T + damping_c * I)^{-1} and its factorization for
+         *        subsequent contact-consistent task queries via cal_constrained_operational_space_inertia().
+         *
+         * @note Must be called after forward_kinematics(). Passing dim_c_ == 0 clears the contact cache
+         *       so subsequent constrained task queries seamlessly reduce to the unconstrained case.
+         *       Uses pivoted symmetric LDLT on A_cc + damping_c * I to handle overdetermined / rank-deficient
+         *       multi-contact configurations safely.
+         * @param[in]  J_c_          Contact/constraint Jacobian matrix (dim_c_ x dof_dyn_, column-major);
+         *                           may be nullptr when dim_c_ == 0.
+         * @param[in]  dim_c_        Constraint dimension m_c (0 clears contact cache).
+         * @param[in]  dof_dyn_      Dynamic DOF of the robot (must equal DOF()).
+         * @param[out] Lambda_c_inv_ Optional m_c x m_c Delassus matrix J_c * M^{-1} * J_c^T (column-major); nullptr to skip.
+         * @param[out] Lambda_c_     Optional m_c x m_c contact-space inertia matrix (column-major); nullptr to skip.
+         * @param[out] N_c_          Optional dof_dyn_ x dof_dyn_ torque-space contact nullspace projector
+         *                           I - J_c^T * J_c_bar^T (column-major); nullptr to skip.
+         * @param[in]  damping_c_    Non-negative diagonal regularization for A_cc inversion (default 1e-6).
+         */
+        virtual void cal_contact_space_inertia(
+            const double* J_c_, size_t dim_c_, size_t dof_dyn_,
+            double* Lambda_c_inv_ = nullptr, double* Lambda_c_ = nullptr,
+            double* N_c_ = nullptr, double damping_c_ = 1e-6) = 0;
+
+        /**
+         * @brief Calculate the contact-consistent operational-space inertia matrix Lambda_{t|c} of a task
+         *        subject to the constraints cached by the most recent cal_contact_space_inertia() call:
+         *            Lambda_{t|c}^{-1} = J_t * M_c^{-1} * J_t^T
+         *                              = J_t M^{-1} J_t^T - (J_t M^{-1} J_c^T) Lambda_c (J_c M^{-1} J_t^T)
+         *            Lambda_{t|c}      = (Lambda_{t|c}^{-1} + damping_t * I)^{-1}
+         *
+         * @note Must be called after forward_kinematics(). If no active contact cache is present (dim_c == 0
+         *       or cal_contact_space_inertia() was not called since the last forward_kinematics()),
+         *       this automatically falls back to unconstrained cal_operational_space_inertia().
+         * @param[in]  J_task_        Task Jacobian matrix (dim_task_ x dof_dyn_, column-major).
+         * @param[in]  dim_task_      Number of task rows m_t.
+         * @param[in]  dof_dyn_       Dynamic DOF of the robot (must equal DOF()).
+         * @param[out] Lambda_tc_inv_ Optional m_t x m_t contact-consistent inverse OSIM (column-major); nullptr to skip.
+         * @param[out] Lambda_tc_     Optional m_t x m_t contact-consistent OSIM (column-major); nullptr to skip.
+         * @param[out] J_bar_tc_      Optional dof_dyn_ x m_t contact-consistent dynamically consistent inverse
+         *                            M_c^{-1} * J_task^T * Lambda_{t|c} (column-major); nullptr to skip.
+         * @param[in]  damping_t_     Non-negative diagonal damping for task-space inversion near singularities.
+         */
+        virtual void cal_constrained_operational_space_inertia(
+            const double* J_task_, size_t dim_task_, size_t dof_dyn_,
+            double* Lambda_tc_inv_, double* Lambda_tc_,
+            double* J_bar_tc_ = nullptr, double damping_t_ = 0.0) = 0;
         
         /**
          * @brief Get the spatial force exerted on the link

@@ -50,11 +50,24 @@ std::shared_ptr<RobotDynamics> load_RobotDynamics(
         return nullptr;
     }
 
-    int num_nodes = nodes.size();
+    int num_nodes = static_cast<int>(nodes.size());
+    if (num_nodes <= 1) {
+        std::cerr << "[Robot Loader] Error: No active joints/bodies parsed from file: " << file_path << "\n";
+        return nullptr;
+    }
 
     // 3. 构建动力学 Graph
     std::shared_ptr<Graph> internal_graph(createGraph(num_nodes), deleteGraph);
+    if (!internal_graph) {
+        std::cerr << "[Robot Loader] Error: Failed to create RDL Graph.\n";
+        return nullptr;
+    }
     for (int i = 1; i < num_nodes; ++i) {
+        if (nodes[i].parent_id < 0 || nodes[i].parent_id >= num_nodes) {
+            std::cerr << "[Robot Loader] Error: Invalid parent_id " << nodes[i].parent_id
+                      << " for node " << i << " (" << nodes[i].node_name << ")\n";
+            return nullptr;
+        }
         internal_graph->add_edge(nodes[i].parent_id, i);
     }
 
@@ -66,8 +79,18 @@ std::shared_ptr<RobotDynamics> load_RobotDynamics(
         }
     }
     // internal_graph->print();
-    // 5. 统一构建动力学模型
-    std::shared_ptr<RobotDynamics> robot_dyn(createRobotDynamics(internal_graph.get()), deleteRobotDynamics);
+    // 5. 统一构建动力学模型（将 internal_graph 绑定到 deleter，确保其生命周期不短于 robot_dyn）
+    RobotDynamics* raw_dyn = createRobotDynamics(internal_graph.get());
+    if (!raw_dyn) {
+        std::cerr << "[Robot Loader] Error: Failed to create RobotDynamics instance.\n";
+        return nullptr;
+    }
+    std::shared_ptr<RobotDynamics> robot_dyn(
+        raw_dyn,
+        [internal_graph](RobotDynamics* p) {
+            deleteRobotDynamics(p);
+        }
+    );
 
     for (int i = 0; i < num_nodes; ++i) {
         const auto& node = nodes[i];

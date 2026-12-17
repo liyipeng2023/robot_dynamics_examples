@@ -1,11 +1,93 @@
-import subprocess
-import re
+import argparse
 import csv
 import os
+import re
+import subprocess
+import sys
 from pathlib import Path
 
+
+def find_binaries(repo_root, binary_names, custom_build_dir=None):
+    """Locate compiled benchmark binaries across Windows, Linux, and macOS build layouts."""
+    exe_ext = ".exe" if os.name == "nt" else ""
+    target_files = [f"{name}{exe_ext}" for name in binary_names]
+
+    if custom_build_dir:
+        custom_path = Path(custom_build_dir).expanduser().resolve()
+        candidate_tiers = [[
+            custom_path,
+            custom_path / "Release",
+            custom_path / "RelWithDebInfo",
+            custom_path / "MinSizeRel",
+            custom_path / "Debug",
+            custom_path / "benchmark",
+            custom_path / "benchmark" / "Release",
+            custom_path / "benchmark" / "RelWithDebInfo",
+            custom_path / "benchmark" / "MinSizeRel",
+            custom_path / "benchmark" / "Debug",
+        ]]
+    else:
+        release_roots = [
+            repo_root / "build",
+            repo_root / "cmake-build-release",
+            repo_root / "build-release",
+            repo_root / "out" / "build" / "x64-Release",
+            repo_root / "out" / "build" / "x64-release",
+        ]
+        relwithdebinfo_roots = [
+            repo_root / "cmake-build-relwithdebinfo",
+        ] + release_roots
+        debug_roots = [
+            repo_root / "cmake-build-debug",
+            repo_root / "out" / "build" / "x64-Debug",
+            repo_root / "out" / "build" / "x64-debug",
+        ] + release_roots
+
+        candidate_tiers = [
+            # Tier 1: Release / single-config builds
+            [r / "benchmark" / "Release" for r in release_roots]
+            + [r / "benchmark" for r in release_roots],
+            # Tier 2: RelWithDebInfo / MinSizeRel
+            [r / "benchmark" / "RelWithDebInfo" for r in relwithdebinfo_roots]
+            + [r / "benchmark" / "MinSizeRel" for r in release_roots]
+            + [repo_root / "cmake-build-relwithdebinfo" / "benchmark"],
+            # Tier 3: Debug builds
+            [r / "benchmark" / "Debug" for r in debug_roots]
+            + [repo_root / "cmake-build-debug" / "benchmark"]
+            + [repo_root / "out" / "build" / "x64-Debug" / "benchmark"]
+            + [repo_root / "out" / "build" / "x64-debug" / "benchmark"],
+        ]
+
+    for tier in candidate_tiers:
+        matches = []
+        seen = set()
+        for bdir in tier:
+            resolved = bdir.resolve()
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            paths = [resolved / fname for fname in target_files]
+            if all(p.is_file() for p in paths):
+                newest_mtime = max(p.stat().st_mtime for p in paths)
+                matches.append((newest_mtime, paths))
+        if matches:
+            matches.sort(key=lambda item: item[0], reverse=True)
+            return matches[0][1]
+
+    return None
+
+
+parser = argparse.ArgumentParser(description="Run RDL vs Pinocchio timing benchmarks.")
+parser.add_argument(
+    "--build-dir",
+    default=os.environ.get("BENCHMARK_BUILD_DIR"),
+    help="Optional path to CMake build directory (or benchmark binary directory).",
+)
+args = parser.parse_args()
+
 script_dir = Path(__file__).resolve().parent
-models_base_dir = script_dir.parent / "models"
+repo_root = script_dir.parent
+models_base_dir = repo_root / "models"
 
 test_cases = [
     {"model": models_base_dir / "ur10e.urdf", "floating": 0},
@@ -14,31 +96,20 @@ test_cases = [
     {"model": models_base_dir / "spot.urdf", "floating": 1},
     {"model": models_base_dir / "atlas.urdf", "floating": 1},
     {"model": models_base_dir / "HumanURDFmodel.urdf", "floating": 1},
-    {"model": models_base_dir / "unitree-h1-2.urdf", "floating": 1}
+    {"model": models_base_dir / "unitree-h1-2.urdf", "floating": 1},
 ]
 
-is_windows = os.name == 'nt'
-exe_ext = ".exe" if is_windows else ""
+found = find_binaries(repo_root, ["benchmark_rdl", "benchmark_pinocchio"], args.build_dir)
+if not found:
+    print(
+        "[Error] Binaries 'benchmark_rdl' / 'benchmark_pinocchio' not found. "
+        "Please compile first or specify --build-dir."
+    )
+    sys.exit(1)
 
-# Automatically locate build directory (supports both build and cmake-build-release)
-possible_build_dirs = [
-    script_dir.parent / "build" / "benchmark",
-    script_dir.parent / "cmake-build-release" / "benchmark"
-]
-
-rdl_bin = None
-pin_bin = None
-for bdir in possible_build_dirs:
-    r_cand = bdir / f"benchmark_rdl{exe_ext}"
-    p_cand = bdir / f"benchmark_pinocchio{exe_ext}"
-    if r_cand.exists() and p_cand.exists():
-        rdl_bin = r_cand
-        pin_bin = p_cand
-        break
-
-if not rdl_bin or not pin_bin:
-    print("[Error] Binaries not found in 'build/benchmark' or 'cmake-build-release/benchmark'. Please compile first.")
-    exit(1)
+rdl_bin, pin_bin = found
+print(f"[Info] Using RDL binary: {rdl_bin}")
+print(f"[Info] Using Pinocchio binary: {pin_bin}")
 
 results = []
 
@@ -55,7 +126,14 @@ for case in test_cases:
     def run_binary(bin_path, name):
         cmd = [str(bin_path), str(model_file), str(floating_base)]
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=60,
+            )
             if res.returncode != 0:
                 print(f"[Error] {name} failed for {model_file.name}:\n{res.stderr}")
                 return None

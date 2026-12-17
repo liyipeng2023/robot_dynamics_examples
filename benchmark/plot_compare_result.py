@@ -1,19 +1,38 @@
-import pandas as pd
+import argparse
+import os
+import sys
+from pathlib import Path
+
+parser = argparse.ArgumentParser(description="Plot RDL vs Pinocchio precision comparison chart.")
+parser.add_argument("--no-show", action="store_true", help="Save chart without displaying GUI window.")
+args = parser.parse_args()
+
+is_headless = (
+    sys.platform.startswith("linux")
+    and not os.environ.get("DISPLAY")
+    and not os.environ.get("WAYLAND_DISPLAY")
+)
+
+import matplotlib
+if is_headless:
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
+import pandas as pd
 
-csv_filename = "benchmark_results.csv"
+script_dir = Path(__file__).resolve().parent
+csv_filename = script_dir / "benchmark_results.csv"
 
-if not pd.io.common.file_exists(csv_filename):
-    print(f"[Error] {csv_filename} not found. Please run the automation script first.")
-    exit(1)
+if not csv_filename.is_file():
+    print(f"[Error] {csv_filename} not found. Please run run_compare_benchmark.py first.")
+    sys.exit(1)
 
 # 读取测试数据
 df = pd.read_csv(csv_filename)
 
 if df.empty:
     print("[Warning] No data found in CSV file.")
-    exit(0)
+    sys.exit(0)
 
 # 如果 CSV 中包含 ModelLabel 则使用，否则降级使用 Model 列
 model_labels = df["ModelLabel"] if "ModelLabel" in df.columns else df["Model"]
@@ -27,6 +46,9 @@ rects1 = ax.bar(x - width, df["CRBA_Max_Error"], width, label='CRBA (Inertia Mat
 rects2 = ax.bar(x, df["RNEA_Max_Error"], width, label='RNEA (Inverse Dynamics tau)', color='#ff7f0e')
 rects3 = ax.bar(x + width, df["ABA_Max_Error"], width, label='ABA (Forward Dynamics ddq)', color='#2ca02c')
 
+# 添加精度参考线（1e-12）
+ax.axhline(y=1.e-12, color='red', linestyle=':', linewidth=1.5, label='Precision Threshold (1e-12)')
+
 # 图表美化与对数坐标设置
 ax.set_ylabel('Max Absolute Error (Log Scale)', fontsize=12)
 ax.set_title('RDL vs Pinocchio Algorithm Precision Comparison Across Robot Models', fontsize=14, fontweight='bold')
@@ -36,13 +58,11 @@ ax.set_yscale('log')  # 对数坐标轴
 ax.legend(fontsize=11)
 ax.grid(True, which="both", ls="--", alpha=0.5)
 
-# 添加精度参考线（1e-12）
-ax.axhline(y=1.e-12, color='red', linestyle=':', linewidth=1.5, label='Precision Threshold (1e-12)')
-
 plt.tight_layout()
 
 # 保存并展示图片
-output_image = "benchmark_comparison.png"
+output_image = script_dir / "benchmark_comparison.png"
 plt.savefig(output_image, dpi=300)
 print(f"[Completed] Comparison chart saved as {output_image}")
-plt.show()
+if not args.no_show and not is_headless:
+    plt.show()

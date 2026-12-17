@@ -107,36 +107,69 @@ namespace RDL {
     };
     // structure for loop constraint
     struct LoopConstraint{
-        size_t model_A; // the model id of frame A
-        size_t frame_A; // the index of frame A in model A
-        double R_A[9];  // rotation w.r.t. frame A (column-major)
-        double r_A[3];  // translation deviating from frame A
-        size_t model_B; // the model id of frame B
-        size_t frame_B; // the index of frame B in model B
-        double R_B[9];  // rotation w.r.t. frame B (column-major)
-        double r_B[3];  // translation deviating from frame B
+        size_t model_A = 0; // the model id of frame A
+        size_t frame_A = 0; // the index of frame A in model A
+        double R_A[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};  // rotation w.r.t. frame A (column-major)
+        double r_A[3] = {0.0, 0.0, 0.0};  // translation deviating from frame A
+        size_t model_B = 0; // the model id of frame B
+        size_t frame_B = 0; // the index of frame B in model B
+        double R_B[9] = {1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0};  // rotation w.r.t. frame B (column-major)
+        double r_B[3] = {0.0, 0.0, 0.0};  // translation deviating from frame B
         ConstraintMask mask;
         //ConstraintType type;
-        size_t dof_A;
-        size_t dof_B;
-        size_t dim_constraint;
+        size_t dof_A = 0;
+        size_t dof_B = 0;
+        size_t dim_constraint = 0;
     };
     // structure for contact constraint
+    constexpr size_t WORLD_MODEL_ID = ROOT_ID;
+
     struct ContactConstraint {
-        size_t model_A;
-        size_t frame_A;
-        size_t model_B;
-        size_t frame_B;
-        double position_A[3];   // local position corresponding to frame A
-        double normal_A[3];     // the normal vector of the contact surface corresponding to frame A
-        double position_B[3];   // local position corresponding to frame B
-        double normal_B[3];     // the normal vector of the contact surface corresponding to frame B
-        double mu;
-        double lambda;
-        double penetration;
-        size_t dof_A;
-        size_t dof_B;
-        size_t dim_constraint;
+        size_t model_A = 0;
+        size_t frame_A = 0;
+        size_t model_B = WORLD_MODEL_ID;
+        size_t frame_B = 0;
+        double position_A[3] = {0.0, 0.0, 0.0};   // local position corresponding to frame A
+        double normal_A[3] = {0.0, 0.0, 1.0};     // contact normal vector (in frame A by default, or world frame if normal_in_world=true), pointing from B to A
+        double position_B[3] = {0.0, 0.0, 0.0};   // local position corresponding to frame B
+        double normal_B[3] = {0.0, 0.0, -1.0};    // contact normal vector corresponding to frame B
+        double mu = 0.0;
+        double lambda = 0.0;
+        double penetration = 0.0;     // penetration depth (>= 0 means penetrating)
+        size_t dof_A = 0;
+        size_t dof_B = 0;
+        size_t dim_constraint = 3;
+        double restitution = 0.0;      // coefficient of restitution e in [0, 1]
+        double compliance = 0.0;       // per-contact compliance / CFM regularization (>= 0)
+        bool normal_in_world = false;  // if true, normal_A is already expressed in world frame (pointing from B to A)
+    };
+
+    enum class ContactSolverType {
+        PROXIMAL_ADMM = 0,
+        PGS = 1
+    };
+
+    struct ContactSolverConfig {
+        ContactSolverType solver_type = ContactSolverType::PROXIMAL_ADMM;
+        size_t max_iters = 100;
+        double tol_primal = 1e-6;
+        double tol_dual = 1e-6;
+        double rho = 1e-2;
+        bool adaptive_rho = true;
+        double omega = 1.0;
+        double erp = 0.2;
+        double cfm = 1e-8;
+        double slop = 1e-4;
+        double restitution_vel_threshold = 0.1;
+        bool warm_start = true;
+        bool use_desaxce = true;
+    };
+
+    struct ContactSolverStats {
+        size_t iterations = 0;
+        double primal_residual = 0.0;
+        double dual_residual = 0.0;
+        bool converged = false;
     };
     // robot data
     struct RobotData

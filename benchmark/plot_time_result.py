@@ -1,19 +1,36 @@
-import pandas as pd
+import argparse
+import os
+import sys
+from pathlib import Path
+
+parser = argparse.ArgumentParser(description="Plot RDL vs Pinocchio timing benchmark charts.")
+parser.add_argument("--no-show", action="store_true", help="Save charts without displaying GUI windows.")
+args = parser.parse_args()
+
+is_headless = (
+    sys.platform.startswith("linux")
+    and not os.environ.get("DISPLAY")
+    and not os.environ.get("WAYLAND_DISPLAY")
+)
+
+import matplotlib
+if is_headless:
+    matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-from pathlib import Path
+import pandas as pd
 
 script_dir = Path(__file__).resolve().parent
 csv_filename = script_dir / "time_benchmark_results.csv"
 
-if not csv_filename.exists():
+if not csv_filename.is_file():
     print(f"[Error] {csv_filename} not found. Please run run_time_benchmark.py first.")
-    exit(1)
+    sys.exit(1)
 
 df = pd.read_csv(csv_filename)
 if df.empty:
     print("[Warning] No data found in CSV file.")
-    exit(0)
+    sys.exit(0)
 
 model_labels = df["ModelLabel"]
 x = np.arange(len(model_labels))
@@ -63,7 +80,7 @@ def plot_comparison_chart(title, rdl_p50_col, rdl_p99_col, pin_p50_col, pin_p99_
             ha='center', va='bottom', fontsize=8, fontweight='bold', color=pct_color
         )
 
-    ax.set_ylabel('Execution Time ($\mu s$)', fontsize=11)
+    ax.set_ylabel(r'Execution Time ($\mu s$)', fontsize=11)
     ax.set_title(f"{title} (Median & P99 Tail Latency)", fontsize=12.5, fontweight='bold')
     ax.set_xticks(x)
     ax.set_xticklabels(model_labels, rotation=22, ha='right', fontsize=9.5)
@@ -106,4 +123,5 @@ for title, r50, r99, p50, p99 in full_algos:
 #for title, r50, r99, p50, p99 in pure_algos:
 #    plot_comparison_chart(title, r50, r99, p50, p99, f"time_benchmark_comparison_{title}.png")
 
-plt.show()
+if not args.no_show and not is_headless:
+    plt.show()
